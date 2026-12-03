@@ -18,12 +18,17 @@ browser_data/
 log/
 mitm_config/
 temp/
-/models/*
+/models/
+*.pth
+*.pt
+*.onnx
 test/
 /dev_docs
 /_*.py
 MahjongCopilot.spec
 /settings*.json
-libriichi3p/*.pyd
-libriichi3p/*.so
+libriichi3p/*
+!libriichi3p/__init__.py
+!libriichi3p/Put libriichi3p files in this folder
 chrome_ext/
+replays/

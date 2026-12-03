@@ -10,11 +10,12 @@ import threading
 
 from game.browser import GameBrowser
 from game.game_state import GameState
-from game.automation import Automation, UiState, JOIN_GAME, END_GAME
+from game.automation import Automation, Positions, UiState, JOIN_GAME, END_GAME
 import mitm
 import proxinject
 import liqi
 from common.mj_helper import MjaiType, GameInfo, MJAI_TILE_2_UNICODE, ActionUnicode, MJAI_TILES_34, MJAI_AKA_DORAS
+from common.mj_analyzer import analyze_discard, evaluate_defense
 from common.log_helper import LOGGER
 from common.settings import Settings
 from common.lan_str import LanStr
@@ -55,7 +56,8 @@ class BotManager:
         self.mitm_proxinject_need_update:bool = False    # set this True to update mitm and prox inject in main thread
         self.is_loading_bot:bool = False                # is bot being loaded
         self.main_thread_exception:Exception = None     # Exception that had stopped the main thread
-        self.game_exception:Exception = None            # game run time error (but does not break main thread)        
+        self.game_exception:Exception = None            # game run time error (but does not break main thread)
+        self.last_review_summary:str = None             # post-game AI review summary from last finished match
         
         
     def start(self):
@@ -137,10 +139,9 @@ class BotManager:
                     return True
         return False
         
-    # mitm restart not working for now. disable this.        
-    # def set_mitm_proxinject_update(self):
-    #     """ restart mitm proxy server"""
-    #     self.mitm_proxinject_need_update = True
+    def set_mitm_proxinject_update(self):
+        """ mark mitm proxy server and proxy injector for restart"""
+        self.mitm_proxinject_need_update = True
         
         
     def set_bot_update(self):
@@ -168,6 +169,26 @@ class BotManager:
             return reaction
         else:   # None
             return None
+
+    def get_display_reaction(self) -> dict | None:
+        """Return latest reaction for HUD/GUI display (persists until next recommendation or round end)."""
+        if self.game_state:
+            return self.game_state.get_display_reaction()
+        return None
+
+    def get_coach_status(self) -> str:
+        """Return live AI agreement rate and blunder alert string, or empty string."""
+        if not getattr(self.st, 'enable_coach_replay', True):
+            return ""
+        if self.game_state and self.game_state.coach:
+            return self.game_state.coach.get_status_line()
+        return ""
+
+    def get_last_review_summary(self) -> str | None:
+        """Return post-game review summary from the last completed match."""
+        if not getattr(self.st, 'enable_coach_replay', True):
+            return None
+        return self.last_review_summary
         
     
     def enable_overlay(self):
@@ -223,7 +244,9 @@ class BotManager:
         """ create Bot object based on settings"""
         try:            
             self.is_loading_bot = True
-            self.bot = None
+            if self.bot is not None:
+                self.bot.close()
+                self.bot = None
             self.bot = get_bot(self.st)
             self.game_exception = None
             LOGGER.info("Created bot: %s. Supported Modes: %s", self.bot.name, self.bot.supported_modes)
@@ -231,7 +254,8 @@ class BotManager:
             LOGGER.warning("Failed to create bot: %s", e, exc_info=True)
             self.bot = None
             self.game_exception = e
-        self.is_loading_bot = False
+        finally:
+            self.is_loading_bot = False
         
     def _create_mitm_and_proxinject(self):
         # create mitm and proxinject threads
@@ -263,16 +287,20 @@ class BotManager:
                 self.fps_counter.frame()
                 self._loop_pre_msg()
                 try:                    
-                    msg = self.mitm_server.get_message()
+                    msg = self.mitm_server.get_message(block=True, timeout=0.05)
                     self._process_msg(msg)                                  
                 except queue.Empty:
-                    time.sleep(0.002)
+                    pass
                 except Exception as e:
                     LOGGER.error("Error processing msg: %s",e, exc_info=True)
                     self.game_exception = e                    
                 self._loop_post_msg()
                                     
             # loop ended, clean up before exit
+            if self.bot is not None:
+                LOGGER.info("Closing bot")
+                self.bot.close()
+                self.bot = None
             LOGGER.info("Shutting down browser")
             self.browser.stop(True)                
             LOGGER.info("Shutting down MITM")
@@ -366,10 +394,10 @@ class BotManager:
                 ...
             
             elif (liqi_type, liqi_method) == (liqi.MsgType.RES, liqi.LiqiMethod.oauth2Login):
-                # lobby login msg
+                # lobby login msg (redact sensitive tokens from log)
                 if self.lobby_flow_id is None:  # record first time in lobby
-                    LOGGER.info("Lobby oauth2Login msg: %s", liqimsg)
-                    LOGGER.info("Lobby login done. lobby flow ID = %s", msg.flow_id)                   
+                    acct_id = liqimsg.get("data", {}).get("accountId")
+                    LOGGER.info("Lobby login done. accountId=%s, lobby flow ID = %s", acct_id, msg.flow_id)
                     self.lobby_flow_id = msg.flow_id
                     self.automation.on_lobby_login(liqimsg)                    
                 else:
@@ -422,9 +450,22 @@ class BotManager:
     def _process_end_game(self):
         # End game processes
         # self.game_flow_id = None
+        if self.game_state and self.game_state.coach:
+            if self.game_state.coach.last_saved_paths is None:
+                try:
+                    self.game_state.coach.save_replay_and_review(
+                        self.game_state.game_mode, self.game_state.seat
+                    )
+                except Exception as e:
+                    LOGGER.warning("Failed to save replay on end game: %s", e)
+            self.last_review_summary = (
+                self.game_state.coach.last_review_summary
+                or self.game_state.coach.build_review_summary()
+            )
         self.game_state = None
         if self.browser:    # fix for corner case
             self.browser.overlay_clear_guidance()
+            self.browser.overlay_clear_indicators()
         self.game_exception = None
         self.automation.on_end_game()
             
@@ -440,13 +481,31 @@ class BotManager:
     
         
     def _update_overlay_guide(self):
-        # Update overlay guide given pending reaction
-        reaction = self.get_pending_reaction()
-        if reaction:
-            guide, options = mjai_reaction_2_guide(reaction, 3, self.st.lan())
+        # Update overlay guide (persists until next recommendation or round end)
+        # and hand tile probability/defense indicators
+        display_reaction = self.get_display_reaction()
+        pending_reaction = self.get_pending_reaction()
+        gi = self.get_game_info()
+
+        if display_reaction:
+            guide, options = mjai_reaction_2_guide(display_reaction, 3, self.st.lan())
+            eff_str = format_efficiency_hint(pending_reaction, gi) if pending_reaction else ""
+            if eff_str:
+                guide = f"{guide}  {eff_str}"
             self.browser.overlay_update_guidance(guide, self.st.lan().OPTIONS_TITLE, options)
         else:
             self.browser.overlay_clear_guidance()
+
+        if getattr(self.st, 'enable_hud_indicators', True) and gi and gi.my_tehai and (pending_reaction or gi.riichi_safe_sets):
+            indicators = build_hand_indicators(
+                pending_reaction, gi, self.automation.to_client_coords, self.automation.scaler
+            )
+            if indicators:
+                self.browser.overlay_update_indicators(indicators)
+            else:
+                self.browser.overlay_clear_indicators()
+        else:
+            self.browser.overlay_clear_indicators()
             
         
     def _update_overlay_botleft(self):
@@ -485,8 +544,11 @@ class BotManager:
         else:
             line = '🟢' + self.st.lan().READY_FOR_GAME            
         
-        text = '\n'.join((text, model_text, autoplay_text, line))       
-        self.browser.overlay_update_botleft(text)
+        lines = [text, model_text, autoplay_text, line]
+        coach_line = self.get_coach_status()
+        if coach_line:
+            lines.append(coach_line)
+        self.browser.overlay_update_botleft('\n'.join(lines))
 
     
     def _do_automation(self, reaction:dict):
@@ -574,3 +636,112 @@ def mjai_reaction_2_guide(reaction:dict, max_options:int=3, lan_str:LanStr=LanSt
                 options.append((name_str, q))
         
     return (action_str, options)
+
+
+def format_efficiency_hint(reaction: dict | None, gi: GameInfo | None) -> str:
+    """Format shanten & ukeire hint string for a recommended discard."""
+    if not reaction or not gi or not gi.my_tehai:
+        return ""
+    target_pai = None
+    re_type = reaction.get('type')
+    if re_type == MjaiType.DAHAI:
+        target_pai = reaction.get('pai')
+    elif re_type == MjaiType.REACH and 'reach_dahai' in reaction:
+        target_pai = reaction['reach_dahai'].get('pai')
+    if not target_pai:
+        return ""
+
+    full_hand = list(gi.my_tehai)
+    if gi.my_tsumohai:
+        full_hand.append(gi.my_tsumohai)
+    eff = analyze_discard(full_hand, target_pai, gi.visible_counts)
+    if not eff:
+        return ""
+    shanten = eff['shanten']
+    shanten_str = "和牌" if shanten < 0 else ("听牌" if shanten == 0 else f"{shanten}向听")
+    return f"[{shanten_str} 进张{eff['ukeire_total']}枚]"
+
+
+def build_hand_indicators(
+    reaction: dict | None,
+    gi: GameInfo,
+    to_client_coords,
+    scaler: float,
+) -> list[dict]:
+    """Build per-tile overlay indicator dicts (probability bar, best highlight, defense badge)."""
+    if not gi or not gi.my_tehai:
+        return []
+
+    prob_map: dict[str, float] = {}
+    best_pai: str | None = None
+    if reaction:
+        meta_options = reaction.get('meta_options') or []
+        for code, q in meta_options:
+            if code in MJAI_TILES_34 or code in MJAI_AKA_DORAS:
+                prob_map[code] = float(q)
+        re_type = reaction.get('type')
+        if re_type == MjaiType.DAHAI:
+            best_pai = reaction.get('pai')
+        elif re_type == MjaiType.REACH and 'reach_dahai' in reaction:
+            best_pai = reaction['reach_dahai'].get('pai')
+            # For reach, use reach_dahai meta_options if available
+            rd_meta = reaction['reach_dahai'].get('meta_options') or []
+            for code, q in rd_meta:
+                if code in MJAI_TILES_34 or code in MJAI_AKA_DORAS:
+                    prob_map[code] = float(q)
+
+    full_hand = [t for t in gi.my_tehai if t != '?']
+    if gi.my_tsumohai and gi.my_tsumohai != '?':
+        full_hand.append(gi.my_tsumohai)
+
+    defense_map = evaluate_defense(full_hand, gi.riichi_safe_sets, gi.visible_counts) if gi.riichi_safe_sets else {}
+
+    tile_w = 0.78 * scaler
+    tile_h = 1.15 * scaler
+    indicators: list[dict] = []
+
+    # Hand tiles (sorted tehai)
+    valid_tehai = [t for t in gi.my_tehai if t != '?']
+    for idx, tile in enumerate(valid_tehai):
+        if idx >= len(Positions.TEHAI_X):
+            break
+        cx, cy = to_client_coords(Positions.TEHAI_X[idx], Positions.TEHAI_Y)
+        prob = prob_map.get(tile, 0.0)
+        is_best = (best_pai == tile)
+        badge_level, badge = defense_map.get(tile, (None, None))
+        if prob >= 0.01 or is_best or badge:
+            indicators.append({
+                'tile': tile,
+                'x': round(cx, 1),
+                'y': round(cy, 1),
+                'tile_w': round(tile_w, 1),
+                'tile_h': round(tile_h, 1),
+                'prob': round(prob, 4),
+                'is_best': is_best,
+                'badge': badge,
+                'badge_level': badge_level,
+            })
+
+    # Drawn tile (tsumohai)
+    if gi.my_tsumohai and gi.my_tsumohai != '?' and len(valid_tehai) < len(Positions.TEHAI_X):
+        tsumo_x = Positions.TEHAI_X[len(valid_tehai)]
+        if not (gi.is_first_round and gi.jikaze == 'E'):
+            tsumo_x += Positions.TRUMO_SPACE
+        cx, cy = to_client_coords(tsumo_x, Positions.TEHAI_Y)
+        prob = prob_map.get(gi.my_tsumohai, 0.0)
+        is_best = (best_pai == gi.my_tsumohai)
+        badge_level, badge = defense_map.get(gi.my_tsumohai, (None, None))
+        if prob >= 0.01 or is_best or badge:
+            indicators.append({
+                'tile': gi.my_tsumohai,
+                'x': round(cx, 1),
+                'y': round(cy, 1),
+                'tile_w': round(tile_w, 1),
+                'tile_h': round(tile_h, 1),
+                'prob': round(prob, 4),
+                'is_best': is_best,
+                'badge': badge,
+                'badge_level': badge_level,
+            })
+
+    return indicators

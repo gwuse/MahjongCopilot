@@ -40,12 +40,6 @@ class BotMortalLocal(BotMjai):
         self._supported_modes = list(self._engines.keys())
         if not self._supported_modes:
             raise LocalModelException("No valid model files found")
-        
-        self.mjai_bot = None
-        self.ignore_next_turn_self_reach:bool = False
-        # thread lock for mjai.bot access
-        # "mutable borrow" issue when running multiple methods at the same time        
-        self.lock = threading.Lock()
     
     @property 
     def supported_modes(self) -> list[GameMode]:

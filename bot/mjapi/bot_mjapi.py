@@ -26,6 +26,7 @@ class BotMjapi(Bot):
         self._login_or_reg()
         self.id = -1
         self.ignore_next_turn_self_reach:bool = False
+        self._closed:bool = False
         
     @property
     def info_str(self):
@@ -63,16 +64,29 @@ class BotMjapi(Bot):
         self.st.save_json()
         LOGGER.info("Login to MJAPI successful with user: %s, model_name=%s", self.st.mjapi_user, self.model_name)
 
-    def __del__(self):
-        LOGGER.debug("Deleting bot %s", self.name)
-        if self.initialized:
-            self.mjapi.stop_bot()
-        if self.mjapi.token:    # update usage and logout on deleting
-            self.st.mjapi_usage = self.mjapi.get_usage()
-            self.st.save_json()
-            self.mjapi.logout()
+    def close(self):
+        """ Explicitly stop bot session and logout from MJAPI."""
+        if self._closed:
+            return
+        self._closed = True
+        LOGGER.debug("Closing bot %s", self.name)
+        try:
+            if self.initialized:
+                self.mjapi.stop_bot()
+                self._initialized = False
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            LOGGER.warning("Failed to stop MJAPI bot on close: %s", e)
+        try:
+            if self.mjapi.token:    # update usage and logout on closing
+                self.st.mjapi_usage = self.mjapi.get_usage()
+                self.st.save_json()
+                self.mjapi.logout()
+                self.mjapi.token = None
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            LOGGER.warning("Failed to logout MJAPI on close: %s", e)
 
     def _init_bot_impl(self, _mode:GameMode=GameMode.MJ4P):
+        self.ignore_next_turn_self_reach = False
         self.mjapi.start_bot(self.seat, BotMjapi.bound, self.model_name)
         self.id = -1
 

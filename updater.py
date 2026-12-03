@@ -1,8 +1,10 @@
 """ Updater class for getting update info from website and update the main program"""
+import hashlib
 import threading
 import subprocess
 import sys
 import os
+import pathlib
 import re
 import shutil
 import zipfile
@@ -173,16 +175,45 @@ class Updater:
         return save_file
     
                     
+    @staticmethod
+    def verify_sha256(file_path:str, expected_sha256:str) -> bool:
+        """ Verify file SHA-256 hex digest against expected value."""
+        sha256 = hashlib.sha256()
+        with open(file_path, 'rb') as f:
+            for chunk in iter(lambda: f.read(65536), b''):
+                sha256.update(chunk)
+        return sha256.hexdigest().lower() == expected_sha256.strip().lower()
+
+    def _verify_download_if_checksum_available(self, fname:str, local_path:str):
+        """ If server publishes <fname>.sha256, verify the downloaded archive matches it."""
+        checksum_url = self.urlbase + fname + ".sha256"
+        try:
+            res = requests.get(checksum_url, timeout=10)
+            if res.status_code == 404:
+                return
+            res.raise_for_status()
+            expected = res.text.strip().split()[0]
+            if not self.verify_sha256(local_path, expected):
+                raise RuntimeError(f"Checksum mismatch for downloaded update {fname}")
+            LOGGER.info("Update package SHA-256 verified.")
+        except requests.RequestException as e:
+            LOGGER.warning("Could not fetch checksum file %s: %s", checksum_url, e)
+
     def unzip_file(self, fname:str) -> str:
-        """ unzip file to its folder
+        """ unzip file to its folder safely (prevents Zip Slip path traversal).
         returns:
             str: extracted folder path
         """
         f_path = os.path.dirname(fname)
-        extract_path = utils.sub_folder(f_path) / Folder.UPDATE
+        extract_path = (utils.sub_folder(f_path) / Folder.UPDATE).resolve()
         if extract_path.exists():
             shutil.rmtree(extract_path)
+        extract_path.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(fname, 'r') as zip_ref:
+            for member in zip_ref.infolist():
+                target_path = (extract_path / member.filename).resolve()
+                if not target_path.is_relative_to(extract_path):
+                    raise ValueError(f"Unsafe path in update archive: {member.filename}")
             zip_ref.extractall(extract_path)
         return str(extract_path)
     
@@ -201,6 +232,7 @@ class Updater:
                 self.update_status = UpdateStatus.DOWNLOADING
                 LOGGER.debug("Downloading update: %s", UPDATE_FILE)
                 fname = self.download_file(UPDATE_FILE)
+                self._verify_download_if_checksum_available(UPDATE_FILE, fname)
                 self.update_status = UpdateStatus.UNZIPPING
                 self.unzip_file(fname)
                 # self.start_update()
@@ -221,6 +253,8 @@ class Updater:
         
     def start_update(self):
         """ Call batch command to start update and then restart main program """
+        if not getattr(sys, 'frozen', False):
+            raise RuntimeError("Auto-update is only supported for packaged executables, not source runs.")
         
         if sys.platform == "win32":
             exec_path = sys.executable
@@ -235,7 +269,7 @@ class Updater:
             taskkill /IM {exec_name} /F
             timeout /t 3 /nobreak
             echo copying new file...
-            set "sourceDir={update_folder}\*"
+            set "sourceDir={update_folder}\\*"
             set "destDir={root_folder}"
             xcopy %sourceDir% %destDir% /s /e /y
             echo Update completed. Restarting {exec_name}...            

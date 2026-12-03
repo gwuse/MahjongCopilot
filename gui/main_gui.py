@@ -8,7 +8,7 @@ import os
 import tkinter as tk
 from tkinter import ttk, messagebox
 
-from bot_manager import BotManager, mjai_reaction_2_guide
+from bot_manager import BotManager, mjai_reaction_2_guide, format_efficiency_hint
 from common.utils import Folder, GameMode, GAME_MODES, GameClientType
 from common.utils import UiState, sub_file, error_to_str
 from common.log_helper import LOGGER, LogHelper
@@ -237,11 +237,8 @@ class MainGUI(tk.Tk):
                 self.bot_manager.set_bot_update()
             if settings_window.gui_need_reload:
                 self.reload_gui()
-            # mitm port occupy issue. Need to restart program for now
-            # if settings_window.mitm_proxinject_updated:
-                # message box to tell user to restart
-                
-            #     self.bot_manager.set_mitm_proxinject_update()
+            if getattr(settings_window, 'mitm_proxinject_updated', False):
+                self.bot_manager.set_mitm_proxinject_update()
             
 
     def _on_btn_help_clicked(self):
@@ -315,20 +312,28 @@ class MainGUI(tk.Tk):
             else:
                 sw.switch_off()
 
-        # Update AI guide from Reaction
+        # Update AI guide from Reaction (persists until next recommendation or round end)
+        gi:GameInfo = self.bot_manager.get_game_info()
+        display_reaction = self.bot_manager.get_display_reaction()
         pending_reaction = self.bot_manager.get_pending_reaction()
-        if pending_reaction:
-            ai_guide_str, options = mjai_reaction_2_guide(pending_reaction, 3, self.st.lan())
+        if display_reaction:
+            ai_guide_str, options = mjai_reaction_2_guide(display_reaction, 3, self.st.lan())
+            eff_str = format_efficiency_hint(pending_reaction, gi) if pending_reaction else ""
+            if eff_str:
+                ai_guide_str += f"  {eff_str}"
             ai_guide_str += '\n'
             for tile_str, weight in options:
                 ai_guide_str += f" {tile_str:8}  {weight*100:4.0f}%\n"
+            coach_line = self.bot_manager.get_coach_status()
+            if coach_line:
+                ai_guide_str += coach_line
             self.ai_guide_var.set(ai_guide_str)
+        elif not self.bot_manager.is_in_game() and self.bot_manager.get_last_review_summary():
+            self.ai_guide_var.set(self.bot_manager.get_last_review_summary())
         else:
-            if not self.ai_guide_var.get():
-                self.ai_guide_var.set("")
+            self.ai_guide_var.set("")
 
         # update game info: display tehai + tsumohai
-        gi:GameInfo = self.bot_manager.get_game_info()
         if gi and gi.my_tehai:
             tehai = gi.my_tehai
             tsumohai = gi.my_tsumohai

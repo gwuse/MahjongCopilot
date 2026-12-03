@@ -24,6 +24,7 @@ class LogHelper:
 
         logger = LOGGER
         logger.setLevel(logging.DEBUG)
+        logger.propagate = False
         formatter = log_formatter()
         
         if console:

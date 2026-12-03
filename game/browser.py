@@ -1,5 +1,9 @@
 """ Game Broswer class for controlling maj-soul web client operations"""
+import base64
+import json
 import logging
+import math
+import random
 import time
 import threading
 import queue
@@ -41,6 +45,9 @@ class GameBrowser:
         self._canvas_id = None              # for overlay
         self._last_botleft_text = None
         self._last_guide = None
+        self._last_indicators = None
+        self._mouse_pos: tuple[float, float] | None = None
+        self._cdp_session = None
 
     def __del__(self):
         self.stop()
@@ -91,6 +98,17 @@ class GameBrowser:
             load_extension_args = "--load-extension=" + ",".join(extensions_list)
 
         LOGGER.info('Starting Chromium, viewport=%dx%d, proxy=%s', self.width, self.height, proxy)
+        # Ensure Playwright finds bundled .local-browsers if PLAYWRIGHT_BROWSERS_PATH is not set
+        if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+            try:
+                import playwright as _pw_pkg
+                local_browsers = os.path.join(
+                    os.path.dirname(_pw_pkg.__file__), "driver", "package", ".local-browsers"
+                )
+                if os.path.isdir(local_browsers):
+                    os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "0"
+            except Exception:  # pylint: disable=broad-exception-caught
+                pass
         with sync_playwright() as playwright:
             if enable_chrome_ext:
                 try:
@@ -157,11 +175,11 @@ class GameBrowser:
                     break
 
                 try:
-                    action = self._action_queue.get_nowait()
+                    action = self._action_queue.get(timeout=0.05)
                     action()
                     # LOGGER.debug("Browser action %s",str(action))
                 except queue.Empty:
-                    time.sleep(0.002)
+                    pass
                 except Exception as e:
                     LOGGER.error('Error processing action: %s', e, exc_info=True)
 
@@ -264,6 +282,7 @@ class GameBrowser:
         """ Queue action: Start showing the overlay"""
         self._last_botleft_text = None
         self._last_guide = None
+        self._last_indicators = None
         self._action_queue.put(self._action_start_overlay)
 
     def stop_overlay(self):
@@ -294,6 +313,18 @@ class GameBrowser:
         if text == self._last_botleft_text:     # skip if same text
             return
         self._action_queue.put(lambda: self._action_overlay_update_botleft(text))
+
+    def overlay_update_indicators(self, indicators:list[dict]):
+        """ Queue action: draw probability bars, best-tile highlight, and defense badges over hand tiles."""
+        if indicators == self._last_indicators:
+            return
+        self._action_queue.put(lambda: self._action_overlay_update_indicators(indicators))
+
+    def overlay_clear_indicators(self):
+        """ Queue action: clear hand tile indicators."""
+        if not self._last_indicators:
+            return
+        self._action_queue.put(self._action_overlay_clear_indicators)
 
 
     def screen_shot(self) -> bytes | None:
@@ -382,8 +413,9 @@ class GameBrowser:
             }})()"""
         self.page.evaluate(js_code)
         self._canvas_id = None
-        self._botleft_text = None
+        self._last_botleft_text = None
         self._last_guide = None
+        self._last_indicators = None
 
     def _overlay_text_params(self):
         font_size = int(self.height/45)  # e.g., 22
@@ -404,6 +436,10 @@ class GameBrowser:
         else:
             options_data = []
 
+        js_line1 = json.dumps(line1)
+        js_option_title = json.dumps(option_title)
+        js_options_data = json.dumps(options_data)
+
         js_code = f"""
         (() => {{
             const canvas = document.getElementById('{self._canvas_id}');
@@ -414,7 +450,7 @@ class GameBrowser:
 
             // Measure the first line of text to determine box width
             ctx.font = "{font_size * 2}px Arial";
-            const firstLineMetrics = ctx.measureText("{line1}");
+            const firstLineMetrics = ctx.measureText({js_line1});
             let box_width = Math.max(firstLineMetrics.width + {font_size}*2, {min_box_width}); // set minimal width
             let box_height = {initial_box_height}; // Pre-defined box height based on number of lines
             
@@ -428,18 +464,18 @@ class GameBrowser:
             // Reset font to draw the first line
             ctx.fillStyle = "#FFFFFF";
             ctx.textBaseline = "top";
-            ctx.fillText("{line1}", {box_left} + {font_size}, {box_top} + {line_space} * 2);
+            ctx.fillText({js_line1}, {box_left} + {font_size}, {box_top} + {line_space} * 2);
 
             // Adjust y-position for the subtitle and option lines
             let yPos = {box_top} + {font_size * 2} + {line_space} * 4; // Position after the first line
             ctx.font = "{font_size}px Arial"; // Font size for options subtitle and lines
             
             // Draw options subtitle
-            ctx.fillText("{option_title}", {box_left} + {font_size}*2, yPos);
+            ctx.fillText({js_option_title}, {box_left} + {font_size}*2, yPos);
             yPos += {font_size} + {line_space}; // Adjust yPos for option lines
 
             // Draw each option line
-            const options = {options_data};
+            const options = {js_options_data};
             options.forEach(option => {{
                 const [text, perc] = option;
                 ctx.fillText(text, {box_left} + {font_size}*2, yPos); // Draw option text
@@ -467,76 +503,197 @@ class GameBrowser:
 
             // Clear the drawing area
             ctx.clearRect({box_left}, {box_top}, {self.width}-{box_left}, {initial_box_height});
-        }});"""
+        }})();"""
         self.page.evaluate(js_code)
         self._last_guide = None
 
     def _action_overlay_update_botleft(self, text:str=None):
+        """Render status + AI agreement rate + recent 5 blunders in the top-right corner
+        (below the ? / settings icons, avoiding any overlap with hand tiles)."""
         if self.is_overlay_working() is False:
             return
 
-        font_size = int(self.height/48)
-        box_top = 0.885
-        box_left = 0
-        box_width = 0.115
-        box_height = 1- box_top
+        font_size = max(12, int(self.height / 54))
+        box_top = 0.115
+        box_left = 0.72
+        box_width = 0.275
+        clear_height = 0.50
 
-        # Escape JavaScript special characters and convert newlines
-        js_text = text.replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n') if text else ''
+        js_text = json.dumps(text or "")
 
         js_code = f"""(() => {{
-            // find canvas context
             const canvas = document.getElementById('{self._canvas_id}');
             if (!canvas || !canvas.getContext) {{
                 return;
             }}
-            const ctx = canvas.getContext('2d');  
-            
-            // clear box          
-            const box_left = canvas.width * {box_left};
-            const box_top = canvas.height * {box_top};
-            const box_width = canvas.width * {box_width};
-            const box_height = canvas.height * {box_height};
-            ctx.clearRect(box_left, box_top, box_width, box_height);
-            
-            // transparent box background
-            ctx.fillStyle = "rgba(0, 0, 0, 0.2)";
-            ctx.fillRect(box_left, box_top, box_width, box_height);            
-            
-            // draw text
-            const text = "{js_text}"
+            const ctx = canvas.getContext('2d');
+
+            const clearX = canvas.width * {box_left};
+            const by = canvas.height * {box_top};
+            const maxW = canvas.width * {box_width};
+            const boxRight = clearX + maxW;
+            const clearH = canvas.height * {clear_height};
+            ctx.clearRect(clearX, by, maxW, clearH);
+
+            const text = {js_text};
             if (!text) {{
-                return; // Skip drawing if text is empty
+                return;
             }}
-            
-            ctx.fillStyle = "#FFFFFF";
-            ctx.textBaseline = "top"
+
+            const lines = text.split('\\n').filter(l => l.length > 0);
+            const padX = {font_size} * 0.5;
+            const padY = {font_size} * 0.45;
+            const lineHeight = {font_size} * 1.32;
             ctx.font = "{font_size}px Arial";
-            
-            // Split text into lines and draw each line
-            const lines = text.split('\\n');
-            const textX = {font_size} * 0.25
-            let startY = canvas.height * {box_top} + {font_size}*0.5;
-            const lineHeight = {font_size} * 1.2; // Adjust line height as needed
+
+            let contentW = 0;
+            lines.forEach(line => {{
+                const w = ctx.measureText(line).width;
+                if (w > contentW) contentW = w;
+            }});
+            const bw = Math.min(maxW, contentW + padX * 2);
+            const bx = boxRight - bw;
+            const bh = Math.min(clearH, padY * 2 + lines.length * lineHeight);
+
+            ctx.fillStyle = "rgba(0, 0, 0, 0.42)";
+            ctx.fillRect(bx, by, bw, bh);
+
+            ctx.textBaseline = "top";
+            ctx.textAlign = "right";
+
             lines.forEach((line, index) => {{
-                ctx.fillText(line, canvas.width * {box_left} + textX, startY + (lineHeight * index));
-            }});            
+                ctx.fillStyle = line.startsWith('⚠') ? "#FFD54F" : "#FFFFFF";
+                ctx.fillText(line, boxRight - padX, by + padY + lineHeight * index, bw - padX * 2);
+            }});
+            ctx.textAlign = "start";
         }})()"""
         self.page.evaluate(js_code)
         self._last_botleft_text = text
 
-    def _overlay_update_indicators(self, bars:list):
-        """ Update the indicators on overlay """
-        # TODO
-        for x,y,height in bars:
-            pass
+    def _action_overlay_update_indicators(self, indicators:list[dict]):
+        """Draw probability bars, optimal tile highlight border, and defense badges above hand tiles."""
+        if not self.is_overlay_working():
+            return
+
+        js_items = json.dumps(indicators)
+        clear_left = int(self.width * 0.115)
+        clear_top = int(self.height * 0.68)
+        clear_w = int(self.width * 0.85)
+        clear_h = int(self.height - clear_top)
+
+        js_code = f"""(() => {{
+            const canvas = document.getElementById('{self._canvas_id}');
+            if (!canvas || !canvas.getContext) return;
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect({clear_left}, {clear_top}, {clear_w}, {clear_h});
+
+            const items = {js_items};
+            const badgeColors = {{
+                genbutsu: '#00E676',
+                kabe: '#FFCA28',
+                suji: '#29B6F6'
+            }};
+
+            items.forEach(item => {{
+                const cx = item.x;
+                const cy = item.y;
+                const tw = item.tile_w;
+                const th = item.tile_h;
+                const prob = item.prob || 0;
+                const isBest = !!item.is_best;
+                const tileTop = cy - th * 0.5;
+                const tileLeft = cx - tw * 0.5;
+
+                // 1. Highlight box around optimal recommended tile
+                if (isBest) {{
+                    ctx.save();
+                    ctx.strokeStyle = '#00E676';
+                    ctx.lineWidth = Math.max(2, tw * 0.07);
+                    ctx.shadowColor = '#00E676';
+                    ctx.shadowBlur = 8;
+                    ctx.strokeRect(tileLeft + 1, tileTop + 1, tw - 2, th - 2);
+                    ctx.restore();
+                }}
+
+                // 2. Probability bar above tile
+                if (prob >= 0.01) {{
+                    const maxBarH = th * 0.85;
+                    const barH = Math.max(4, maxBarH * Math.min(1, prob));
+                    const barW = tw * 0.56;
+                    const barX = cx - barW * 0.5;
+                    const barBottom = tileTop - th * 0.28;
+                    const barY = barBottom - barH;
+
+                    ctx.fillStyle = isBest ? 'rgba(0, 230, 118, 0.88)' : 'rgba(64, 196, 255, 0.72)';
+                    ctx.fillRect(barX, barY, barW, barH);
+
+                    const pctText = Math.round(prob * 100) + '%';
+                    const fontSize = Math.max(10, Math.round(tw * 0.26));
+                    ctx.font = 'bold ' + fontSize + 'px Arial';
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'bottom';
+                    ctx.fillStyle = isBest ? '#00E676' : '#FFFFFF';
+                    ctx.fillText(pctText, cx, barY - 2);
+                }}
+
+                // 3. Defense safety badge (现 / 壁 / 筋)
+                if (item.badge) {{
+                    const bSize = Math.max(11, Math.round(tw * 0.28));
+                    const pillW = tw * 0.62;
+                    const pillH = bSize + 4;
+                    const pillX = cx - pillW * 0.5;
+                    const pillY = tileTop - pillH - 2;
+                    ctx.fillStyle = badgeColors[item.badge_level] || '#90A4AE';
+                    ctx.fillRect(pillX, pillY, pillW, pillH);
+                    ctx.font = 'bold ' + bSize + 'px Arial';
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillStyle = '#000000';
+                    ctx.fillText(item.badge, cx, pillY + pillH * 0.5 + 0.5);
+                }}
+            }});
+            ctx.textAlign = 'start';
+        }})();"""
+        self.page.evaluate(js_code)
+        self._last_indicators = indicators
+
+    def _action_overlay_clear_indicators(self):
+        """Clear the hand tile indicators area."""
+        if not self.is_overlay_working():
+            return
+        clear_left = int(self.width * 0.115)
+        clear_top = int(self.height * 0.68)
+        clear_w = int(self.width * 0.85)
+        clear_h = int(self.height - clear_top)
+        js_code = f"""(() => {{
+            const canvas = document.getElementById('{self._canvas_id}');
+            if (!canvas || !canvas.getContext) return;
+            const ctx = canvas.getContext('2d');
+            ctx.clearRect({clear_left}, {clear_top}, {clear_w}, {clear_h});
+        }})();"""
+        self.page.evaluate(js_code)
+        self._last_indicators = None
 
 
     def _action_screen_shot(self, res_queue:queue.Queue, time_ms:int=5000):
-        """ take screen shot from browser page
-        Params:
-            res_queue: queue for saving the image buff data"""
+        """ Take screenshot via CDP Page.captureScreenshot (avoids Playwright viewport
+        emulation override that causes a brief DPI shrink/flash on Windows HiDPI screens).
+        """
         if self.is_page_normal():
+            try:
+                if self._cdp_session is None:
+                    self._cdp_session = self.context.new_cdp_session(self.page)
+                res = self._cdp_session.send(
+                    "Page.captureScreenshot",
+                    {"format": "png", "fromSurface": True},
+                )
+                ss_bytes = base64.b64decode(res["data"])
+                res_queue.put(ss_bytes)
+                return
+            except Exception as cdp_err:
+                LOGGER.debug("CDP screenshot failed, falling back to page.screenshot: %s", cdp_err)
+                self._cdp_session = None
+
             try:
                 ss_bytes:BytesIO = self.page.screenshot(timeout=time_ms)
                 res_queue.put(ss_bytes)

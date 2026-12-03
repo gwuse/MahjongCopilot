@@ -2,6 +2,7 @@
 implement wrappers for supportting different bot types
 """
 import json
+import threading
 from abc import ABC, abstractmethod
 
 from common.log_helper import LOGGER
@@ -62,6 +63,10 @@ class Bot(ABC):
     def react(self, input_msg:dict) -> dict | None:
         """ input mjai msg and get bot output if any, or None if not"""
 
+    def close(self):
+        """ Release any resources held by the bot (override in subclasses if needed)."""
+        self._initialized = False
+
     def react_batch(self, input_list:list[dict]) -> dict | None:
         """ input list of mjai msg and get the last output, if any"""
         
@@ -82,6 +87,8 @@ class BotMjai(Bot):
         
         self.mjai_bot = None
         self.ignore_next_turn_self_reach:bool = False
+        # thread lock for mjai_bot access to prevent Rust "mutable borrow" errors
+        self._lock = threading.RLock()
         
     
     @property
@@ -95,48 +102,54 @@ class BotMjai(Bot):
     
     
     def _init_bot_impl(self, mode:GameMode=GameMode.MJ4P):
-        engine = self._get_engine(mode)
-        if not engine:
-            raise BotNotSupportingMode(mode)
-        if mode == GameMode.MJ4P:
-            try:
-                import libriichi
-            except:
-                import riichi as libriichi
-            self.mjai_bot = libriichi.mjai.Bot(engine, self.seat)
-        elif mode == GameMode.MJ3P:
-            import libriichi3p
-            self.mjai_bot = libriichi3p.mjai.Bot(engine, self.seat)
-        else:
-            raise BotNotSupportingMode(mode)          
+        with self._lock:
+            self.ignore_next_turn_self_reach = False
+            engine = self._get_engine(mode)
+            if not engine:
+                raise BotNotSupportingMode(mode)
+            if mode == GameMode.MJ4P:
+                try:
+                    import libriichi
+                except ImportError:
+                    import riichi as libriichi
+                self.mjai_bot = libriichi.mjai.Bot(engine, self.seat)
+            elif mode == GameMode.MJ3P:
+                import libriichi3p
+                self.mjai_bot = libriichi3p.mjai.Bot(engine, self.seat)
+            else:
+                raise BotNotSupportingMode(mode)          
             
         
     def react(self, input_msg:dict) -> dict:
-        if self.mjai_bot is None:
-            return None        
-        if self.ignore_next_turn_self_reach:    # ignore repetitive self reach. only for the very next msg
-            if input_msg['type'] == MjaiType.REACH and input_msg['actor'] == self.seat:
-                LOGGER.debug("Ignoring repetitive self reach msg, reach msg already sent to AI last turn")
+        with self._lock:
+            if self.mjai_bot is None:
+                return None        
+            if self.ignore_next_turn_self_reach:    # ignore repetitive self reach. only for the very next msg
+                if input_msg['type'] == MjaiType.REACH and input_msg['actor'] == self.seat:
+                    LOGGER.debug("Ignoring repetitive self reach msg, reach msg already sent to AI last turn")
+                    self.ignore_next_turn_self_reach = False
+                    return None
+                self.ignore_next_turn_self_reach = False
+                
+            str_input = json.dumps(input_msg)
+
+            react_str = self.mjai_bot.react(str_input)
+            if react_str is None:
                 return None
-            self.ignore_next_turn_self_reach = False
-            
-        str_input = json.dumps(input_msg)
-
-        react_str = self.mjai_bot.react(str_input)
-        if react_str is None:
-            return None
-        reaction = json.loads(react_str)
-        # Special treatment for self reach output msg
-        # mjai only outputs dahai msg after the reach msg
-        if reaction['type'] == MjaiType.REACH and reaction['actor'] == self.seat:  # Self reach
-            # get the subsequent dahai message,
-            # appeding it to the reach reaction msg as 'reach_dahai' key
-            LOGGER.debug("Send reach msg to get reach_dahai. Cannot go back to unreach!")
-            # TODO make a clone of mjai_bot so reach can be tested to get dahai without affecting the game
-
-            reach_msg = {'type': MjaiType.REACH, 'actor': self.seat}
-            reach_dahai_str = self.mjai_bot.react(json.dumps(reach_msg))
-            reach_dahai = json.loads(reach_dahai_str)
-            reaction['reach_dahai'] = reach_dahai
-            self.ignore_next_turn_self_reach = True     # ignore very next reach msg
-        return reaction
+            reaction = json.loads(react_str)
+            # Special treatment for self reach output msg
+            # mjai only outputs dahai msg after the reach msg
+            if reaction['type'] == MjaiType.REACH and reaction['actor'] == self.seat:  # Self reach
+                reach_msg = {'type': MjaiType.REACH, 'actor': self.seat}
+                # Prefer cloning mjai_bot if supported so reach preview does not mutate real state
+                if hasattr(self.mjai_bot, 'clone') and callable(self.mjai_bot.clone):
+                    cloned_bot = self.mjai_bot.clone()
+                    reach_dahai_str = cloned_bot.react(json.dumps(reach_msg))
+                    reaction['reach_dahai'] = json.loads(reach_dahai_str)
+                else:
+                    LOGGER.debug("Send reach msg to get reach_dahai. Cannot go back to unreach!")
+                    reach_dahai_str = self.mjai_bot.react(json.dumps(reach_msg))
+                    reach_dahai = json.loads(reach_dahai_str)
+                    reaction['reach_dahai'] = reach_dahai
+                    self.ignore_next_turn_self_reach = True     # ignore very next reach msg
+            return reaction

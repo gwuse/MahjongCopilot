@@ -30,6 +30,8 @@ class Settings:
         self.inject_process_name:str = self._get_value("inject_process_name", "jantama_mahjongsoul")
         self.language:str = self._get_value("language", list(LAN_OPTIONS.keys())[-1], self.valid_language)  # language code
         self.enable_overlay:bool = self._get_value("enable_overlay", True, self.valid_bool) # not shown
+        self.enable_hud_indicators:bool = self._get_value("enable_hud_indicators", True, self.valid_bool)
+        self.enable_coach_replay:bool = self._get_value("enable_coach_replay", True, self.valid_bool)
         
         # AI Model settings
         self.model_type:str = self._get_value("model_type", "Local")
@@ -63,6 +65,10 @@ class Settings:
         self.auto_join_game:bool = self._get_value("auto_join_game", False, self.valid_bool)
         self.auto_join_level:int = self._get_value("auto_join_level", 1, self.valid_game_level)
         self.auto_join_mode:int = self._get_value("auto_join_mode", utils.GAME_MODES[0], self.valid_game_mode)
+        self.auto_join_delay_lower:float = self._get_value("auto_join_delay_lower", 2.0, lambda x: 0 <= x <= 60)
+        self.auto_join_delay_upper:float = self._get_value(
+            "auto_join_delay_upper", max(6.0, self.auto_join_delay_lower),
+            lambda x: self.auto_join_delay_lower <= x <= 120)
         
         self.save_json()
         LOGGER.info("Settings initialized and saved to %s", self._json_file)

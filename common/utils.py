@@ -38,6 +38,7 @@ class Folder:
     UPDATE = "update"
     TEMP = 'temp'
     CHROME_EXT = 'chrome_ext'
+    REPLAY = 'replays'
 
 
 class GameClientType(Enum):
@@ -135,15 +136,17 @@ def wait_for_file(file:str, timeout:int=5) -> bool:
 
 def sub_run_args() -> dict:
     """ return **args for subprocess.run"""
-    startup_info = subprocess.STARTUPINFO()
-    startup_info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-    startup_info.wShowWindow = subprocess.SW_HIDE
     args = {
-        'capture_output':True, 
+        'capture_output': True,
         'text': True,
         'check': False,
-        'shell': True,
-        'startupinfo': startup_info}
+        'shell': False,
+    }
+    if sys.platform == "win32":
+        startup_info = subprocess.STARTUPINFO()
+        startup_info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup_info.wShowWindow = subprocess.SW_HIDE
+        args['startupinfo'] = startup_info
     return args
 
 
@@ -175,7 +178,7 @@ def is_certificate_installed(cert_file:str) -> tuple[bool, str]:
             cmd = ['security', 'find-certificate', '-c', serial_number, '/Library/Keychains/System.keychain']
             store_found_phrase = 'attributes:'
         else:   # unsupported platform
-            return False
+            return False, "Unsupported platform"
         args = sub_run_args()
         result = subprocess.run(cmd, **args)    #pylint:disable=subprocess-run-check
         # Check if the command output indicates the certificate was found

@@ -79,12 +79,17 @@ def encode(data: bytes):
 
 class LiqiProto:
     """ converting Majsoul protobuf data captured from websocket to readable json messages"""
+    _json_proto_cache = None
+
     def __init__(self):
         self.msg_id = 1
         self.tot = 0
         self.res_type = dict()
-        jsonf = utils.sub_file('liqi_proto','liqi.json')
-        self.jsonProto = json.load(open(jsonf, 'r', encoding='utf-8'))
+        if LiqiProto._json_proto_cache is None:
+            jsonf = utils.sub_file('liqi_proto', 'liqi.json')
+            with open(jsonf, 'r', encoding='utf-8') as f:
+                LiqiProto._json_proto_cache = json.load(f)
+        self.jsonProto = LiqiProto._json_proto_cache
 
     def init(self):
         self.msg_id = 1

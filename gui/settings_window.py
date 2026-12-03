@@ -215,8 +215,11 @@ class SettingsWindow(tk.Toplevel):
         cur_row += 1       
         _label = ttk.Label(main_frame, text=self.st.lan().RANDOM_CHOICE)
         _label.grid(row=cur_row, column=0, **args_label)
-        self.randomized_choice_var = tk.StringVar(value=self.st.ai_randomize_choice)
-        options = ['0 (Off)',1,2,3,4,5]
+        options = ['0 (Off)', 1, 2, 3, 4, '5 (Top3 Random)']
+        init_rc = options[0] if self.st.ai_randomize_choice == 0 else (
+            options[-1] if self.st.ai_randomize_choice == 5 else self.st.ai_randomize_choice
+        )
+        self.randomized_choice_var = tk.StringVar(value=init_rc)
         random_choice_entry = ttk.Combobox(
             main_frame, textvariable=self.randomized_choice_var, values=options, state="readonly", width=std_wid)
         random_choice_entry.grid(row=cur_row, column=1, **args_entry)
@@ -240,6 +243,27 @@ class SettingsWindow(tk.Toplevel):
         self.delay_random_upper_var = tk.DoubleVar(value=self.st.delay_random_upper)
         delay_upper_entry = tk.Entry(main_frame, textvariable= self.delay_random_upper_var,width=std_wid)
         delay_upper_entry.grid(row=cur_row, column=2, **args_entry)
+
+        # next game countdown delay lower/upper & HUD/coach toggles
+        cur_row += 1
+        _label = ttk.Label(main_frame, text=self.st.lan().AUTO_JOIN_DELAY_RANGE)
+        _label.grid(row=cur_row, column=0, **args_label)
+        self.auto_join_delay_lower_var = tk.DoubleVar(value=self.st.auto_join_delay_lower)
+        tk.Entry(main_frame, textvariable=self.auto_join_delay_lower_var, width=std_wid).grid(row=cur_row, column=1, **args_entry)
+        self.auto_join_delay_upper_var = tk.DoubleVar(value=self.st.auto_join_delay_upper)
+        tk.Entry(main_frame, textvariable=self.auto_join_delay_upper_var, width=std_wid).grid(row=cur_row, column=2, **args_entry)
+
+        cur_row += 1
+        self.enable_hud_indicators_var = tk.BooleanVar(value=self.st.enable_hud_indicators)
+        ttk.Checkbutton(
+            main_frame, variable=self.enable_hud_indicators_var,
+            text=self.st.lan().ENABLE_HUD_INDICATORS, width=std_wid * 2
+        ).grid(row=cur_row, column=0, columnspan=2, **args_entry)
+        self.enable_coach_replay_var = tk.BooleanVar(value=self.st.enable_coach_replay)
+        ttk.Checkbutton(
+            main_frame, variable=self.enable_coach_replay_var,
+            text=self.st.lan().ENABLE_COACH_REPLAY, width=std_wid * 2
+        ).grid(row=cur_row, column=2, columnspan=2, **args_entry)
         
         # tips :Settings
         cur_row += 1
@@ -320,6 +344,14 @@ class SettingsWindow(tk.Toplevel):
             return
         delay_lower_new = max(0,delay_lower_new)
         delay_upper_new = max(delay_lower_new, delay_upper_new)
+        try:
+            join_delay_lower_new = self.auto_join_delay_lower_var.get()
+            join_delay_upper_new = self.auto_join_delay_upper_var.get()
+        except Exception as _e:
+            messagebox.showerror("⚠", self.st.lan().AUTO_JOIN_DELAY_RANGE)
+            return
+        join_delay_lower_new = max(0.0, join_delay_lower_new)
+        join_delay_upper_new = max(join_delay_lower_new, join_delay_upper_new)
         
         # === save new values to setting ===        
         self.st.auto_launch_browser = self.auto_launch_var.get()
@@ -349,6 +381,10 @@ class SettingsWindow(tk.Toplevel):
         self.st.auto_reply_emoji_rate = reply_emoji_new        
         self.st.delay_random_lower = delay_lower_new
         self.st.delay_random_upper = delay_upper_new
+        self.st.auto_join_delay_lower = join_delay_lower_new
+        self.st.auto_join_delay_upper = join_delay_upper_new
+        self.st.enable_hud_indicators = self.enable_hud_indicators_var.get()
+        self.st.enable_coach_replay = self.enable_coach_replay_var.get()
         
         self.st.save_json()
         self.exit_save = True

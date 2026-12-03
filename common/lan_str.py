@@ -64,6 +64,9 @@ class LanStr:
     RANDOM_CHOICE = "Randomize AI Choice"
     REPLY_EMOJI_CHANCE = "Reply Emoji Rate"
     RANDOM_DELAY_RANGE = "Base Delay Range (sec)"    
+    AUTO_JOIN_DELAY_RANGE = "Next Game Delay (sec)"
+    ENABLE_HUD_INDICATORS = "HUD Prob Bars & Defense"
+    ENABLE_COACH_REPLAY = "AI Coach & Auto Replay"
     GAME_LEVELS = ["Bronze", "Silver", "Gold", "Jade", "Throne"]
     GAME_MODES = ["4-P East","4-P South","3-P East","3-P South"]
     MOUSE_RANDOM_MOVE = "Randomize Move"
@@ -199,6 +202,9 @@ class LanStrZHS(LanStr):
     REPLY_EMOJI_CHANCE = "回复表情概率"
     
     RANDOM_DELAY_RANGE = "基础延迟随机范围(秒)"
+    AUTO_JOIN_DELAY_RANGE = "继续下一局延迟(秒)"
+    ENABLE_HUD_INDICATORS = "手牌概率柱与防守角标"
+    ENABLE_COACH_REPLAY = "一致率/恶手与自动牌谱"
     GAME_LEVELS = ["铜之间", "银之间", "金之间", "玉之间", "王座之间"]
     GAME_MODES = ["四人东","四人南","三人东","三人南"]
     MOUSE_RANDOM_MOVE = "鼠标移动随机化"

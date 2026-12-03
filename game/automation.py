@@ -292,6 +292,20 @@ class Automation:
         self.ui_state:UiState = UiState.NOT_RUNNING   # Where game UI is at. initially not running 
         
         self.last_emoji_time:float = 0.0        # timestamp of last emoji sent   
+        self._next_lobby_delay:float = self._roll_lobby_retry_delay()
+
+    def _roll_lobby_retry_delay(self) -> float:
+        """Return a randomized lobby retry interval around auto_retry_interval."""
+        base = getattr(self.st, 'auto_retry_interval', 1.5)
+        return base * random.uniform(0.85, 1.6)
+
+    def get_next_game_delay(self) -> float:
+        """Return randomized countdown delay (seconds) before joining the next match."""
+        low = getattr(self.st, 'auto_join_delay_lower', 2.0)
+        high = getattr(self.st, 'auto_join_delay_upper', 6.0)
+        if high < low:
+            high = low
+        return random.uniform(low, high)
     
     def is_running_execution(self):
         """ if task is still running"""
@@ -424,20 +438,36 @@ class Automation:
         return True
     
     def randomize_action(self, action:dict, gi:GameInfo) -> dict:
-        """ Randomize ai choice: pick according to probaility from top 3 options"""
-        n = self.st.ai_randomize_choice     # randomize strength. 0 = no random, 5 = according to probability
-        if n == 0:
+        """ Randomize AI choice among top 3 tile options.
+        Strength n (0..5):
+            0: strictly follow top-1 AI recommendation (no randomization)
+            1..4: smoothly interpolate via power = (5 - n) / 2.0
+                  (n=1 -> power 2.0, n=3 -> exact AI probability, n=4 -> flatter)
+            5: completely uniform random among the top 3 tile options
+        """
+        n = self.st.ai_randomize_choice
+        if n <= 0:
             return action
         mjai_type = action['type']
         if mjai_type == MjaiType.DAHAI:
             orig_pai = action['pai']
-            options:dict = action['meta_options']            # e.g. {'1m':0.95, 'P':0.045, 'N':0.005, ...}
+            options = action.get('meta_options')
+            if not options:
+                return action
             # get dahai options (tile only) from top 3
-            top_ops:list = [(k,v) for k,v in options[:3] if k in MJAI_TILES_SORTED]        
-            #pick from top3 according to probability
-            power = 1 / (0.2 * n)
-            sum_probs = sum([v**power for k,v in top_ops])
-            top_ops_powered = [(k, v**power/sum_probs) for k,v in top_ops]
+            top_ops:list = [(k,v) for k,v in options[:3] if k in MJAI_TILES_SORTED]
+            if not top_ops:
+                return action
+            if n >= 5:
+                # Completely uniform random among top 3 candidates
+                uniform_p = 1.0 / len(top_ops)
+                top_ops_powered = [(k, uniform_p) for k, _v in top_ops]
+            else:
+                power = (5 - n) / 2.0
+                sum_probs = sum([v**power for _k, v in top_ops])
+                if sum_probs <= 0:
+                    return action
+                top_ops_powered = [(k, v**power / sum_probs) for k, v in top_ops]
             
             # 1. Calculate cumulative probabilities
             cumulative_probs = [top_ops_powered[0][1]]
@@ -448,6 +478,7 @@ class Automation:
             rand_prob = random.random()  # Random float: 0.0 <= x < 1.0
             chosen_pai = orig_pai  # Default in case no option is selected, for safety
             prob = top_ops_powered[0][1]
+            orig_prob = top_ops[0][1]
             for i, cum_prob in enumerate(cumulative_probs):
                 if rand_prob < cum_prob:
                     chosen_pai = top_ops_powered[i][0]  # This is the selected key based on probability
@@ -512,12 +543,12 @@ class Automation:
 
         
         idx = random.randint(0, 8)
-        x,y = Positions.EMOJI_BUTTON
-        steps = [ActionStepDelay(random.uniform(1.5, 3.0)), ActionStepMove(x*self.scaler, y*self.scaler)]
+        x, y = self.to_client_coords(*Positions.EMOJI_BUTTON)
+        steps = [ActionStepDelay(random.uniform(1.5, 3.0)), ActionStepMove(x, y)]
         steps.append(ActionStepDelay(random.uniform(0.1, 0.2)))
         steps.append(ActionStepClick())
-        x,y = Positions.EMOJIS[idx]
-        steps.append(ActionStepMove(x*self.scaler,y*self.scaler))
+        x, y = self.to_client_coords(*Positions.EMOJIS[idx])
+        steps.append(ActionStepMove(x, y))
         steps.append(ActionStepDelay(random.uniform(0.1, 0.2)))
         steps.append(ActionStepClick())
         self._task = AutomationTask(self.executor, f"SendEmoji{idx}", f"Send emoji {idx}")
@@ -680,8 +711,15 @@ class Automation:
     
     @property
     def scaler(self):
-        """ scaler for 16x9 -> game resolution"""
-        return self.executor.width/16
+        """ scaler for 16x9 -> game resolution (fits inside viewport while preserving 16:9 aspect ratio)"""
+        return min(self.executor.width / 16.0, self.executor.height / 9.0)
+
+    def to_client_coords(self, x:float, y:float) -> tuple[float, float]:
+        """ Convert 16x9 logical coordinates to client viewport pixel coordinates (handles letterboxing)."""
+        scale = self.scaler
+        offset_x = (self.executor.width - 16.0 * scale) / 2.0
+        offset_y = (self.executor.height - 9.0 * scale) / 2.0
+        return (offset_x + x * scale, offset_y + y * scale)
     
     def steps_randomized_move(self, x:float, y:float) -> list[ActionStep]:
         """ generate list of steps for a randomized mouse move
@@ -695,10 +733,11 @@ class Automation:
                 rx = max(0, min(16, rx))
                 ry = y + 9*random.uniform(-0.5, 0.5)
                 ry = max(0, min(9, ry))
-                steps.append(ActionStepMove(rx*self.scaler, ry*self.scaler, random.randint(2, 5)))
+                cx, cy = self.to_client_coords(rx, ry)
+                steps.append(ActionStepMove(cx, cy, random.randint(2, 5)))
                 steps.append(ActionStepDelay(random.uniform(0.05, 0.11)))
         # then move to target
-        tx, ty = x*self.scaler, y*self.scaler
+        tx, ty = self.to_client_coords(x, y)
         steps.append(ActionStepMove(tx, ty, random.randint(2, 5)))
         return steps
     
@@ -738,7 +777,8 @@ class Automation:
         steps.append(delay_step)
         
         xmid, ymid = 16 * random.uniform(0.25, 0.75), 9 * random.uniform(0.25, 0.75)
-        move_step = ActionStepMove(xmid*self.scaler, ymid*self.scaler, random.randint(2, 5))
+        cx, cy = self.to_client_coords(xmid, ymid)
+        move_step = ActionStepMove(cx, cy, random.randint(2, 5))
         move_step.ignore_step_change = ignore_step_change
         steps.append(move_step)
         return steps
@@ -829,13 +869,18 @@ class Automation:
                 LOGGER.debug("Visual sees main menu with diff %.1f", diff)
                 self.ui_state = UiState.MAIN_MENU
                 break
-            yield ActionStepDelay(random.uniform(0.5, 1))
+            yield ActionStepDelay(random.uniform(0.6, 1.4))
+
+        # Randomized cooldown countdown before queueing the next match
+        next_delay = self.get_next_game_delay()
+        LOGGER.info("Waiting %.2fs before joining next game...", next_delay)
+        yield ActionStepDelay(next_delay)
         
         # click on Ranked Mode
         x,y = Positions.MENUS[0]
         for step in self.steps_randomized_move_click(x,y):
             yield step
-        yield ActionStepDelay(random.uniform(0.5, 1.5))
+        yield ActionStepDelay(random.uniform(0.6, 1.8))
         
         # click on level        
         if self.st.auto_join_level >= 3:  # jade/throne requires mouse wheel
@@ -861,17 +906,19 @@ class Automation:
         """ decide what "lobby action" to execute based on current state."""
         if not self.can_automate(True):
             return
-        if self._task:      # Cancel if interval not reached
-            if time.time() - self._task.last_exe_time < self.st.auto_retry_interval:                
+        if self._task:      # Cancel if randomized interval not reached
+            if time.time() - self._task.last_exe_time < self._next_lobby_delay:                
                 return False
             
         if self.ui_state == UiState.NOT_RUNNING:
             pass
         elif self.ui_state == UiState.MAIN_MENU:
+            self._next_lobby_delay = self._roll_lobby_retry_delay()
             self.automate_join_game()
         elif self.ui_state == UiState.IN_GAME:
             pass
         elif self.ui_state == UiState.GAME_ENDING:
+            self._next_lobby_delay = self._roll_lobby_retry_delay()
             self.automate_end_game()
         else:
             LOGGER.error("Unknow UI state:%s", self.ui_state)

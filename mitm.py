@@ -1,6 +1,7 @@
 """ Mitm proxy server for intercepting data to/from the game server"""
 import threading
 import asyncio
+import logging
 import queue
 import json
 from dataclasses import dataclass
@@ -88,7 +89,7 @@ class WSDataInterceptor:
                 else:
                     # LOGGER.debug("Majsoul Aliyun Log detected, len = %d", len(str(qs)))
                     LOGGER.debug("Majsoul Aliyun Log: %s", qs)
-            except:
+            except (KeyError, IndexError, ValueError, TypeError):
                 return
     
 SOCKS5 = "socks5"
@@ -109,6 +110,7 @@ class MitmController:
         
         self.mitm_thread = None
         self.dump_master = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self.proxy_port = None
         self.mode = None
         self.upstream_proxy = None
@@ -132,11 +134,26 @@ class MitmController:
         )
         self.mitm_thread.start()
     
+    @staticmethod
+    def _detach_mitm_log_handlers(loop: asyncio.AbstractEventLoop):
+        """Remove mitmproxy log handlers bound to a closing event loop from the root logger."""
+        root_logger = logging.getLogger()
+        for h in list(root_logger.handlers):
+            master = getattr(h, "master", None)
+            if master is not None and getattr(master, "event_loop", None) is loop:
+                root_logger.removeHandler(h)
+
     def _run_mitm_task(self):
         """Thread target: this runs the event loop for the async part."""
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        loop.run_until_complete(self._run_mitm_async())
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._run_mitm_async())
+        finally:
+            self._detach_mitm_log_handlers(loop)
+            self._loop = None
+            loop.close()
 
     
     async def _run_mitm_async(self):
@@ -146,6 +163,7 @@ class MitmController:
         if self.mode==HTTP:
             if self.upstream_proxy:
                 opts = options.Options(
+                    listen_host="127.0.0.1",
                     listen_port=self.proxy_port,
                     confdir=str(self.mitm_config_folder),
                     mode=[f"upstream:{self.upstream_proxy}"],
@@ -153,12 +171,14 @@ class MitmController:
                 up_log_str = f" (upstream_proxy={self.upstream_proxy})"
             else:
                 opts = options.Options(
+                    listen_host="127.0.0.1",
                     listen_port=self.proxy_port,
                     confdir=str(self.mitm_config_folder),
                 )
             self.proxy_str = f"{HTTP}://{ip_port}"
         elif self.mode==SOCKS5:
             opts = options.Options(
+                listen_host="127.0.0.1",
                 listen_port=self.proxy_port,
                 confdir=str(self.mitm_config_folder),
                 mode=[SOCKS5],
@@ -185,12 +205,16 @@ class MitmController:
         LOGGER.debug("mitm thread exiting")
     
     def stop(self):
-        """ shutdown mitm proxy server and join thread"""        
+        """ shutdown mitm proxy server and join thread"""
         if self.mitm_thread and self.mitm_thread.is_alive():
-            self.dump_master.shutdown()
-            del self.dump_master
+            if self.dump_master is not None:
+                if self._loop is not None and not self._loop.is_closed():
+                    self._loop.call_soon_threadsafe(self.dump_master.shutdown)
+                else:
+                    self.dump_master.shutdown()
+            self.mitm_thread.join(timeout=5)
             self.dump_master = None
-            self.mitm_thread.join()
+            self.mitm_thread = None
     
     def is_running(self) -> bool:
         """ return True if mitm proxy server is running"""
