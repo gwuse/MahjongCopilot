@@ -36,7 +36,9 @@
 
 | 问题 / 场景 | 原版行为 | v0.7.0 修复 |
 | :--- | :--- | :--- |
-| **主界面自动操作前闪烁缩小 1/3** | Windows 150% HiDPI 下 `page.screenshot()` 触发视口缩放覆写导致画面闪缩 | 改为持久 CDP 会话调用 `Page.captureScreenshot(fromSurface=True)`，彻底消除闪烁（异常时自动回退） |
+| **主界面自动操作前闪烁缩小 1/3** | Windows 150% HiDPI 下 `page.screenshot()` 触发视口缩放覆写导致画面闪缩 | 改为持久 CDP 会话调用 `Page.captureScreenshot(fromSurface=True)`，并在截图瞬间临时隐藏 HUD `<canvas>`，彻底消除闪烁且不受悬浮文字干扰 |
+| **自动点击点到物理鼠标位置** | 先 `move` 再延迟 `0.3~0.5s` 后无坐标 `down/up`，鼠标在窗口内时会劫持点击坐标 | `ActionStepClick` / `ActionStepMouseDown` 显式携带目标 `(x, y)`，改为 Playwright 原子 `page.mouse.click(x, y, delay)` |
+| **打完一把后自动续局误点进商店** | `_end_game_iter()` 先测主菜单再盲等 `2~3s` 后点击右下角 `(14.35, 8.12)`，恰好点中主界面商店图标 | 重写为先等待再检测、点击前一瞬间二次复检主菜单；`_join_game_iter()` 倒计时后复检主菜单并增加入队冷却 |
 | **HUD 推荐框无法清屏** | `_action_overlay_clear_guide()` 的 JS 立即执行函数漏掉末尾 `()` | 补全 `})();` 并改用 `json.dumps()` 安全转义所有 HUD 文本 |
 | **退出或重启 MITM 报错 `Event loop is closed`** | `mitmproxy` 往 root logger 挂载的 handler 在事件循环关闭后仍触发回调 | 关闭事件循环前自动卸载对应 `MitmLogHandler`，并为应用 `LOGGER` 设置 `propagate = False` |
 | **MITM 代理修改端口后无法热重启** | 跨线程直接调用 `DumpMaster.shutdown()` 导致端口未释放 | 改为 `loop.call_soon_threadsafe(dump_master.shutdown)` 并恢复热重启入口 |
@@ -44,7 +46,7 @@
 | **空闲 500Hz 忙轮询耗 CPU** | `BotManager` 与 `GameBrowser` 使用 `get_nowait() + sleep(0.002)` | 改为阻塞式 `queue.get(timeout=0.05)` |
 | **跨线程竞态与异常标志卡死** | `GameState` 与 `BotMjai` 无锁访问；异常时 `is_bot_calculating` / `is_ms_syncing` 不复位 | 引入 `threading.RLock`，对外返回手牌副本快照，并用 `try ... finally` 保证状态复位 |
 | **析构函数发起网络请求不可靠** | `BotMjapi.__del__` 中执行 `stop_bot` / `logout` | 在 `Bot` 基类新增显式 `close()`，在切换模型与退出时主动释放 |
-| **杂项逻辑缺陷** | `liqi_data_name in LiqiAction.Hule` 子串误判；`randomize_action` 空列表越界；`liqi.json` 重复读盘且未 `with` 关闭；Playwright 未设 `PLAYWRIGHT_BROWSERS_PATH=0` 找不到内置 Chromium | 全部修复，并新增自动检测 `.local-browsers` 逻辑 |
+| **杂项逻辑缺陷** | `liqi_data_name in LiqiAction.Hule` 子串误判；`randomize_action` 空列表越界；`liqi.json` 重复读盘且未 `with` 关闭；`.lq.Route.heartbeat` 持续刷警告日志；Playwright 未设 `PLAYWRIGHT_BROWSERS_PATH=0` 找不到内置 Chromium | 全部修复，静默忽略未知 `Route` 心跳包，并新增自动检测 `.local-browsers` 逻辑 |
 
 ---
 
@@ -60,7 +62,7 @@
   * 新增一键启动脚本 `start.bat`（支持双击无黑框启动及 `--console` 查看实时日志）；
   * 升级 `scripts/generate_exe.bat`，打包前自动备份并保留 `dist\MahjongCopilot\libriichi3p`，自动同步 `models/` 与 `replays/`；
   * 更新应用图标（紫罗兰渐变背景 + 金色圆角边框），与原版清晰区分。
-* **自动化测试**：新增 `tests/test_core.py`（25 项单元测试，覆盖协议编解码、状态机与同步、向听/进张/防守分析、AI 教练与复盘导出、多比例坐标、随机化档位与更新器安全校验）。
+* **自动化测试**：新增 `tests/test_core.py`（28 项单元测试，覆盖协议编解码、状态机与同步、向听/进张/防守分析、AI 教练与复盘导出、原子点击与自动续局防误点、多比例坐标、随机化档位与更新器安全校验）。
 
 ---
 

@@ -167,12 +167,16 @@ class ActionStepMove(ActionStep):
     
 @dataclass
 class ActionStepClick(ActionStep):
-    """ Click mouse left at current position"""
+    """ Click mouse left at explicit (x, y) if provided, else current position"""
     delay:float = field(default=80) # delay before button down/up
+    x:float|None = field(default=None)
+    y:float|None = field(default=None)
 
 @dataclass
 class ActionStepMouseDown(ActionStep):
-    """ Mouse down action"""
+    """ Mouse down action (moves to x, y first if provided)"""
+    x:float|None = field(default=None)
+    y:float|None = field(default=None)
     
 @dataclass
 class ActionStepMouseUp(ActionStep):
@@ -225,12 +229,14 @@ class AutomationTask:
         if isinstance(step, ActionStepMove):
             self.executor.mouse_move(step.x, step.y, step.steps, True)
         elif isinstance(step, ActionStepClick):
-            # self.executor.mouse_click(step.delay, True)
-            self.executor.mouse_down(True)
-            time.sleep(step.delay/1000) # sleep here instead of in browser thread
-            self.executor.mouse_up(True)
+            if step.x is not None and step.y is not None:
+                self.executor.mouse_click(step.delay, True, step.x, step.y)
+            else:
+                self.executor.mouse_down(True)
+                time.sleep(step.delay/1000) # sleep here instead of in browser thread
+                self.executor.mouse_up(True)
         elif isinstance(step, ActionStepMouseDown):
-            self.executor.mouse_down(True)
+            self.executor.mouse_down(True, step.x, step.y)
         elif isinstance(step, ActionStepMouseUp):
             self.executor.mouse_up(True)
         elif isinstance(step, ActionStepWheel):
@@ -543,14 +549,14 @@ class Automation:
 
         
         idx = random.randint(0, 8)
-        x, y = self.to_client_coords(*Positions.EMOJI_BUTTON)
-        steps = [ActionStepDelay(random.uniform(1.5, 3.0)), ActionStepMove(x, y)]
+        ex, ey = self.to_client_coords(*Positions.EMOJI_BUTTON)
+        steps = [ActionStepDelay(random.uniform(1.5, 3.0)), ActionStepMove(ex, ey)]
         steps.append(ActionStepDelay(random.uniform(0.1, 0.2)))
-        steps.append(ActionStepClick())
-        x, y = self.to_client_coords(*Positions.EMOJIS[idx])
-        steps.append(ActionStepMove(x, y))
+        steps.append(ActionStepClick(80, ex, ey))
+        mx, my = self.to_client_coords(*Positions.EMOJIS[idx])
+        steps.append(ActionStepMove(mx, my))
         steps.append(ActionStepDelay(random.uniform(0.1, 0.2)))
-        steps.append(ActionStepClick())
+        steps.append(ActionStepClick(80, mx, my))
         self._task = AutomationTask(self.executor, f"SendEmoji{idx}", f"Send emoji {idx}")
         self._task.start_action_steps(steps, None)
         self.last_emoji_time = time.time()
@@ -593,13 +599,15 @@ class Automation:
             steps = self.steps_randomized_move(x, y)         
         else:       # tedashi: find the index and discard
             idx = gi.my_tehai.index(dahai)
-            steps = self.steps_randomized_move(Positions.TEHAI_X[idx], Positions.TEHAI_Y)
+            x, y = Positions.TEHAI_X[idx], Positions.TEHAI_Y
+            steps = self.steps_randomized_move(x, y)
         
+        tx, ty = self.to_client_coords(x, y)
         # drag or click to dahai
         if self.st.auto_dahai_drag:
-            steps += self.steps_mouse_drag_to_center()
+            steps += self.steps_mouse_drag_to_center(tx, ty)
         else:
-            steps += self.steps_mouse_click()
+            steps += self.steps_mouse_click(tx, ty)
             steps += self.steps_move_to_center(True)  # move to screen center to avoid highlighting a tile.
         return steps
     
@@ -742,27 +750,27 @@ class Automation:
         return steps
     
     def steps_randomized_move_click(self, x:float, y:float) -> list[ActionStep]:
-        """ generate list of steps for a randomized mouse move and click
+        """ generate list of steps for a randomized mouse move and atomic click at target (x, y)
         Params:
-            x, y: target position in 16x9 resolution
-            random_moves(int): number of random moves before target. None -> use settings"""
+            x, y: target position in 16x9 resolution"""
         steps = self.steps_randomized_move(x, y)
         steps.append(ActionStepDelay(random.uniform(0.3, 0.5)))
-        steps.append(ActionStepClick(random.randint(60, 100)))
+        tx, ty = self.to_client_coords(x, y)
+        steps.append(ActionStepClick(random.randint(60, 100), tx, ty))
         return steps
     
-    def steps_mouse_click(self) -> list[ActionStep]:
+    def steps_mouse_click(self, tx:float|None=None, ty:float|None=None) -> list[ActionStep]:
         """ generate list of steps for a simple mouse click"""
         steps = []
         steps.append(ActionStepDelay(random.uniform(0.2, 0.4)))
-        steps.append(ActionStepClick(random.randint(60, 100)))
+        steps.append(ActionStepClick(random.randint(60, 100), tx, ty))
         return steps
     
-    def steps_mouse_drag_to_center(self) -> list[ActionStep]:
+    def steps_mouse_drag_to_center(self, tx:float|None=None, ty:float|None=None) -> list[ActionStep]:
         """ steps for dragging to center (e.g. for dahai)"""
         steps = []
         steps.append(ActionStepDelay(random.uniform(0.1, 0.3)))
-        steps.append(ActionStepMouseDown())
+        steps.append(ActionStepMouseDown(tx, ty))
         steps += self.steps_move_to_center(False)
         steps.append(ActionStepDelay(random.uniform(0.1, 0.3)))
         steps.append(ActionStepMouseUp())
@@ -834,19 +842,33 @@ class Automation:
         return True
         
     def _end_game_iter(self) -> Iterator[ActionStep]:
-        # generate action steps for exiting a match until main menu tested
+        # Generate action steps for exiting a match until main menu is confirmed.
+        # Always delay BEFORE checking MAIN_MENU, and re-verify immediately before clicking
+        # Positions.GAMEOVER[0] (which overlaps the Shop button on the main menu!).
         while True:
+            yield ActionStepDelay(random.uniform(1.8, 2.8))
+
             res, diff = self.g_v.comp_temp(ImgTemp.MAIN_MENU)
             if res:     # stop on main menu
                 LOGGER.debug("Visual sees main menu with diff %.1f", diff)
                 self.ui_state = UiState.MAIN_MENU
                 break
-            
-            yield ActionStepDelay(random.uniform(2,3))
-            
-            x,y = Positions.GAMEOVER[0]
-            for step in self.steps_randomized_move_click(x,y):
+            LOGGER.debug("EndGame: not main menu yet (diff=%.1f), preparing confirm click", diff)
+
+            x, y = Positions.GAMEOVER[0]
+            for step in self.steps_randomized_move(x, y):
                 yield step
+            yield ActionStepDelay(random.uniform(0.2, 0.35))
+
+            # Re-check right before clicking so a transition completing mid-move never clicks Shop
+            res_before_click, diff2 = self.g_v.comp_temp(ImgTemp.MAIN_MENU)
+            if res_before_click:
+                LOGGER.debug("Visual sees main menu right before click (diff %.1f), skipping gameover click", diff2)
+                self.ui_state = UiState.MAIN_MENU
+                break
+
+            tx, ty = self.to_client_coords(x, y)
+            yield ActionStepClick(random.randint(60, 100), tx, ty)
             
     def automate_join_game(self):
         """ Automate join next game """
@@ -875,12 +897,18 @@ class Automation:
         next_delay = self.get_next_game_delay()
         LOGGER.info("Waiting %.2fs before joining next game...", next_delay)
         yield ActionStepDelay(next_delay)
+
+        # Re-verify still on main menu after countdown before clicking Ranked
+        still_menu, diff = self.g_v.comp_temp(ImgTemp.MAIN_MENU)
+        if not still_menu:
+            LOGGER.debug("Left main menu during join countdown (diff=%.1f), aborting join click", diff)
+            return
         
         # click on Ranked Mode
         x,y = Positions.MENUS[0]
         for step in self.steps_randomized_move_click(x,y):
             yield step
-        yield ActionStepDelay(random.uniform(0.6, 1.8))
+        yield ActionStepDelay(random.uniform(0.8, 1.6))
         
         # click on level        
         if self.st.auto_join_level >= 3:  # jade/throne requires mouse wheel
@@ -894,13 +922,15 @@ class Automation:
         x,y = Positions.LEVELS[self.st.auto_join_level]
         for step in self.steps_randomized_move_click(x,y):
             yield step        
-        yield ActionStepDelay(random.uniform(0.5, 1.5))
+        yield ActionStepDelay(random.uniform(0.8, 1.5))
         
         # click on mode
         mode_idx = GAME_MODES.index(self.st.auto_join_mode)
         x,y = Positions.MODES[mode_idx]
         for step in self.steps_randomized_move_click(x,y):
-            yield step    
+            yield step
+        # Brief cooldown while entering matchmaking queue so decide_lobby_action won't re-trigger immediately
+        yield ActionStepDelay(random.uniform(4.0, 6.0))
     
     def decide_lobby_action(self):
         """ decide what "lobby action" to execute based on current state."""

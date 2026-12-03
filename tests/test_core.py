@@ -186,7 +186,7 @@ from bot.bot import Bot, BotMjai  # noqa: E402
 from bot_manager import build_hand_indicators, format_efficiency_hint  # noqa: E402
 from game.coach import GameCoach  # noqa: E402
 from game.game_state import GameState  # noqa: E402
-from game.automation import Automation, Positions  # noqa: E402
+from game.automation import Automation, ActionStepClick, Positions  # noqa: E402
 from updater import Updater  # noqa: E402
 
 
@@ -532,6 +532,34 @@ class TestAutomation(unittest.TestCase):
                 self.assertIn(chosen, counts)
                 counts[chosen] += 1
         self.assertEqual(counts, {'1m': 1, '2m': 1, '3m': 1})
+
+    def test_move_click_attaches_explicit_coords(self):
+        auto = self._make_automation(1280, 720)
+        steps = auto.steps_randomized_move_click(11.5, 2.75)
+        clicks = [s for s in steps if isinstance(s, ActionStepClick)]
+        self.assertEqual(len(clicks), 1)
+        self.assertAlmostEqual(clicks[0].x, 11.5 * 80.0)
+        self.assertAlmostEqual(clicks[0].y, 2.75 * 80.0)
+
+    def test_end_game_iter_skips_click_when_main_menu_appears_mid_move(self):
+        auto = self._make_automation(1280, 720)
+        # First check (after initial delay) -> False; second check (right before click) -> True
+        auto.g_v.comp_temp = mock.Mock(side_effect=[(False, 45.0), (True, 12.0)])
+        steps = list(auto._end_game_iter())
+        clicks = [s for s in steps if isinstance(s, ActionStepClick)]
+        self.assertEqual(len(clicks), 0)
+
+    def test_join_game_iter_aborts_if_left_main_menu_after_countdown(self):
+        auto = self._make_automation(1280, 720)
+        auto.st.auto_join_level = 0
+        auto.st.auto_join_mode = '4E'
+        auto.st.auto_join_delay_lower = 0.0
+        auto.st.auto_join_delay_upper = 0.0
+        # Sees main menu initially, then user left main menu during countdown -> must NOT click
+        auto.g_v.comp_temp = mock.Mock(side_effect=[(True, 12.0), (False, 50.0)])
+        steps = list(auto._join_game_iter())
+        clicks = [s for s in steps if isinstance(s, ActionStepClick)]
+        self.assertEqual(len(clicks), 0)
 
 
 class TestUpdaterSecurity(unittest.TestCase):

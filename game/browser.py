@@ -245,18 +245,18 @@ class GameBrowser:
         if blocking:
             finish_event.wait()
 
-    def mouse_click(self, delay:float=80, blocking:bool=False):
-        """ Queue action: mouse click at (x,y) on viewport
-        if block, wait until action is done"""
+    def mouse_click(self, delay:float=80, blocking:bool=False, x:float|None=None, y:float|None=None):
+        """ Queue action: mouse click at (x,y) on viewport (or current pos if x/y None).
+        if blocking, wait until action is done"""
         finish_event = threading.Event()
-        self._action_queue.put(lambda: self._action_mouse_click(delay, finish_event))
+        self._action_queue.put(lambda: self._action_mouse_click(delay, finish_event, x, y))
         if blocking:
             finish_event.wait()
 
-    def mouse_down(self, blocking:bool=False):
-        """ Queue action: mouse down on page"""
+    def mouse_down(self, blocking:bool=False, x:float|None=None, y:float|None=None):
+        """ Queue action: mouse down on page (moves to x,y first if specified)"""
         finish_event = threading.Event()
-        self._action_queue.put(lambda: self._action_mouse_down(finish_event))
+        self._action_queue.put(lambda: self._action_mouse_down(finish_event, x, y))
         if blocking:
             finish_event.wait()
 
@@ -351,16 +351,20 @@ class GameBrowser:
         self.page.mouse.move(x=x, y=y, steps=steps)
         finish_event.set()
 
-    def _action_mouse_click(self, delay:float, finish_event:threading.Event):
-        """ mouse click on page at (x,y)"""
-        # self.page.mouse.click(x=x, y=y, delay=delay)
-        self.page.mouse.down()
-        time.sleep(delay/1000)
-        self.page.mouse.up()
+    def _action_mouse_click(self, delay:float, finish_event:threading.Event, x:float|None=None, y:float|None=None):
+        """ Atomic mouse click at explicit (x, y) so physical cursor inside window cannot hijack clicks."""
+        if x is not None and y is not None:
+            self.page.mouse.click(x=x, y=y, delay=delay)
+        else:
+            self.page.mouse.down()
+            time.sleep(delay/1000)
+            self.page.mouse.up()
         finish_event.set()
 
-    def _action_mouse_down(self, finish_event:threading.Event):
-        """ mouse down on page"""
+    def _action_mouse_down(self, finish_event:threading.Event, x:float|None=None, y:float|None=None):
+        """ mouse down on page (re-syncs to explicit x,y if provided)"""
+        if x is not None and y is not None:
+            self.page.mouse.move(x=x, y=y, steps=1)
         self.page.mouse.down()
         finish_event.set()
 
@@ -675,31 +679,48 @@ class GameBrowser:
         self._last_indicators = None
 
 
+    def _set_overlay_visibility(self, visible: bool):
+        """Temporarily hide/show the HUD overlay canvas so visual template matching sees the clean game."""
+        if not self.is_overlay_working():
+            return
+        vis = "visible" if visible else "hidden"
+        try:
+            self.page.evaluate(
+                f"(() => {{ const c = document.getElementById('{self._canvas_id}'); if (c) c.style.visibility = '{vis}'; }})()"
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass
+
     def _action_screen_shot(self, res_queue:queue.Queue, time_ms:int=5000):
         """ Take screenshot via CDP Page.captureScreenshot (avoids Playwright viewport
         emulation override that causes a brief DPI shrink/flash on Windows HiDPI screens).
+        Temporarily hides the HUD canvas so overlay text never pollutes template matching.
         """
         if self.is_page_normal():
+            self._set_overlay_visibility(False)
             try:
-                if self._cdp_session is None:
-                    self._cdp_session = self.context.new_cdp_session(self.page)
-                res = self._cdp_session.send(
-                    "Page.captureScreenshot",
-                    {"format": "png", "fromSurface": True},
-                )
-                ss_bytes = base64.b64decode(res["data"])
-                res_queue.put(ss_bytes)
-                return
-            except Exception as cdp_err:
-                LOGGER.debug("CDP screenshot failed, falling back to page.screenshot: %s", cdp_err)
-                self._cdp_session = None
+                try:
+                    if self._cdp_session is None:
+                        self._cdp_session = self.context.new_cdp_session(self.page)
+                    res = self._cdp_session.send(
+                        "Page.captureScreenshot",
+                        {"format": "png", "fromSurface": True},
+                    )
+                    ss_bytes = base64.b64decode(res["data"])
+                    res_queue.put(ss_bytes)
+                    return
+                except Exception as cdp_err:
+                    LOGGER.debug("CDP screenshot failed, falling back to page.screenshot: %s", cdp_err)
+                    self._cdp_session = None
 
-            try:
-                ss_bytes:BytesIO = self.page.screenshot(timeout=time_ms)
-                res_queue.put(ss_bytes)
-            except Exception as e:
-                LOGGER.error("Error taking screenshot: %s", e, exc_info=True)
-                res_queue.put(None)
+                try:
+                    ss_bytes:BytesIO = self.page.screenshot(timeout=time_ms)
+                    res_queue.put(ss_bytes)
+                except Exception as e:
+                    LOGGER.error("Error taking screenshot: %s", e, exc_info=True)
+                    res_queue.put(None)
+            finally:
+                self._set_overlay_visibility(True)
         else:
             res_queue.put(None)
             LOGGER.debug("Page not loaded, no screenshot")

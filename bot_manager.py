@@ -27,6 +27,7 @@ from bot import Bot, get_bot
 METHODS_TO_IGNORE = [
     liqi.LiqiMethod.checkNetworkDelay,
     liqi.LiqiMethod.heartbeat,
+    '.lq.Route.heartbeat',
     liqi.LiqiMethod.loginBeat,
     liqi.LiqiMethod.fetchAccountActivityData,
     liqi.LiqiMethod.fetchServerTime,

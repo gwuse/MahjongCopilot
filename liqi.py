@@ -136,19 +136,29 @@ class LiqiProto:
                 # assert(msg_id not in self.res_type)
                 method_name = msg_block[0]['data'].decode()                
                 _, lq, service, rpc = method_name.split('.')
-                proto_domain = self.jsonProto['nested'][lq]['nested'][service]['methods'][rpc]
-                liqi_pb2_req = getattr(pb, proto_domain['requestType'])
-                proto_obj = liqi_pb2_req.FromString(msg_block[1]['data'])
-                dict_obj = MessageToDict(proto_obj, including_default_value_fields=True)
-                self.res_type[msg_id] = (method_name, getattr(
-                    pb, proto_domain['responseType']))
-                self.msg_id = msg_id
+                service_dict = self.jsonProto['nested'][lq]['nested'].get(service)
+                if service_dict is None or rpc not in service_dict.get('methods', {}):
+                    # Unknown service/method (e.g. .lq.Route.heartbeat): record None so RES parses cleanly
+                    self.res_type[msg_id] = (method_name, None)
+                    self.msg_id = msg_id
+                    dict_obj = {}
+                else:
+                    proto_domain = service_dict['methods'][rpc]
+                    liqi_pb2_req = getattr(pb, proto_domain['requestType'])
+                    proto_obj = liqi_pb2_req.FromString(msg_block[1]['data'])
+                    dict_obj = MessageToDict(proto_obj, including_default_value_fields=True)
+                    self.res_type[msg_id] = (method_name, getattr(
+                        pb, proto_domain['responseType']))
+                    self.msg_id = msg_id
             elif msg_type == MsgType.RES:
                 assert(len(msg_block[0]['data']) == 0)
                 assert(msg_id in self.res_type)
                 method_name, liqi_pb2_res = self.res_type.pop(msg_id)
-                proto_obj = liqi_pb2_res.FromString(msg_block[1]['data'])
-                dict_obj = MessageToDict(proto_obj, including_default_value_fields=True)
+                if liqi_pb2_res is None:
+                    dict_obj = {}
+                else:
+                    proto_obj = liqi_pb2_res.FromString(msg_block[1]['data'])
+                    dict_obj = MessageToDict(proto_obj, including_default_value_fields=True)
             else:
                 LOGGER.error('unknow msg (type=%s): %s', msg_type, buf)
                 return None
