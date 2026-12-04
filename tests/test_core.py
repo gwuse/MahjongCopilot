@@ -183,11 +183,20 @@ from common import mj_helper  # noqa: E402
 from common import mj_analyzer  # noqa: E402
 from common.utils import GameMode  # noqa: E402
 from bot.bot import Bot, BotMjai  # noqa: E402
-from bot_manager import build_hand_indicators, format_efficiency_hint  # noqa: E402
+from bot_manager import (  # noqa: E402
+    build_hand_indicators,
+    format_efficiency_hint,
+    annotate_options_efficiency,
+    mjai_reaction_2_guide,
+    build_annotated_guide,
+    format_persistent_tenpai_status,
+    format_wall_status,
+)
 from game.coach import GameCoach  # noqa: E402
 from game.game_state import GameState  # noqa: E402
-from game.automation import Automation, ActionStepClick, Positions  # noqa: E402
-from updater import Updater  # noqa: E402
+from game.automation import Automation, AutomationTask, ActionStepClick, ActionStepMove, ActionStepDelay, Positions  # noqa: E402
+from game.img_proc import ScreenState  # noqa: E402
+from updater import Updater, UpdateStatus  # noqa: E402
 
 
 class DummyBot(Bot):
@@ -535,19 +544,48 @@ class TestAutomation(unittest.TestCase):
 
     def test_move_click_attaches_explicit_coords(self):
         auto = self._make_automation(1280, 720)
-        steps = auto.steps_randomized_move_click(11.5, 2.75)
-        clicks = [s for s in steps if isinstance(s, ActionStepClick)]
-        self.assertEqual(len(clicks), 1)
-        self.assertAlmostEqual(clicks[0].x, 11.5 * 80.0)
-        self.assertAlmostEqual(clicks[0].y, 2.75 * 80.0)
+        xs, ys = set(), set()
+        for _ in range(10):
+            steps = auto.steps_randomized_move_click(11.5, 2.75, jitter_x=0.22, jitter_y=0.12)
+            moves = [s for s in steps if isinstance(s, ActionStepMove)]
+            clicks = [s for s in steps if isinstance(s, ActionStepClick)]
+            self.assertEqual(len(clicks), 1)
+            # Final move lands on the exact same jittered target as the atomic click
+            self.assertAlmostEqual(moves[-1].x, clicks[0].x)
+            self.assertAlmostEqual(moves[-1].y, clicks[0].y)
+            self.assertLessEqual(abs(clicks[0].x - 11.5 * 80.0), 0.22 * 80.0 + 1e-6)
+            self.assertLessEqual(abs(clicks[0].y - 2.75 * 80.0), 0.12 * 80.0 + 1e-6)
+            xs.add(round(clicks[0].x, 2))
+            ys.add(round(clicks[0].y, 2))
+        self.assertGreater(len(xs), 1)
+        self.assertGreater(len(ys), 1)
 
     def test_end_game_iter_skips_click_when_main_menu_appears_mid_move(self):
         auto = self._make_automation(1280, 720)
-        # First check (after initial delay) -> False; second check (right before click) -> True
-        auto.g_v.comp_temp = mock.Mock(side_effect=[(False, 45.0), (True, 12.0)])
+        # First check -> GAMEOVER_CONFIRM; re-check right before click -> MAIN_MENU -> must NOT click!
+        auto.g_v.detect_screen_state = mock.Mock(side_effect=[
+            (ScreenState.GAMEOVER_CONFIRM, 0.99, 1.0),
+            (ScreenState.MAIN_MENU, 0.98, 2.0),
+            (ScreenState.MAIN_MENU, 0.98, 2.0),
+        ])
         steps = list(auto._end_game_iter())
         clicks = [s for s in steps if isinstance(s, ActionStepClick)]
         self.assertEqual(len(clicks), 0)
+
+    def test_end_game_iter_handles_reward_popup_and_subpage_back(self):
+        auto = self._make_automation(1280, 720)
+        auto.g_v.detect_screen_state = mock.Mock(side_effect=[
+            (ScreenState.GAMEOVER_REWARD, 0.99, 0.5),
+            (ScreenState.SUBPAGE_BACK, 0.99, 0.5),
+            (ScreenState.SUBPAGE_BACK, 0.99, 0.5),  # mid-move re-verify
+            (ScreenState.MAIN_MENU, 0.99, 1.0),
+        ])
+        steps = list(auto._end_game_iter())
+        clicks = [s for s in steps if isinstance(s, ActionStepClick)]
+        self.assertEqual(len(clicks), 2)
+        # 1st click: center safe area (~8.0 * 80 = 640); 2nd click: top-left back arrow (~0.72 * 80 = 58)
+        self.assertAlmostEqual(clicks[0].x, 8.0 * 80.0, delta=0.65 * 80.0)
+        self.assertAlmostEqual(clicks[1].x, 0.72 * 80.0, delta=0.12 * 80.0)
 
     def test_join_game_iter_aborts_if_left_main_menu_after_countdown(self):
         auto = self._make_automation(1280, 720)
@@ -556,10 +594,36 @@ class TestAutomation(unittest.TestCase):
         auto.st.auto_join_delay_lower = 0.0
         auto.st.auto_join_delay_upper = 0.0
         # Sees main menu initially, then user left main menu during countdown -> must NOT click
-        auto.g_v.comp_temp = mock.Mock(side_effect=[(True, 12.0), (False, 50.0)])
+        auto.g_v.detect_screen_state = mock.Mock(side_effect=[
+            (ScreenState.MAIN_MENU, 0.98, 2.0),
+            (ScreenState.UNKNOWN, 0.10, 80.0),
+        ])
         steps = list(auto._join_game_iter())
         clicks = [s for s in steps if isinstance(s, ActionStepClick)]
         self.assertEqual(len(clicks), 0)
+
+    def test_join_game_iter_skips_when_already_matchmaking_and_closes_modals(self):
+        auto = self._make_automation(1280, 720)
+        auto.st.auto_join_level = 2
+        auto.st.auto_join_mode = '3E'
+        auto.st.auto_join_delay_lower = 0.0
+        auto.st.auto_join_delay_upper = 0.0
+        # Already in matchmaking -> 0 clicks!
+        auto.g_v.detect_screen_state = mock.Mock(return_value=(ScreenState.MATCHMAKING, 0.99, 1.0))
+        self.assertEqual([s for s in auto._join_game_iter() if isinstance(s, ActionStepClick)], [])
+
+        # Closed-loop happy path: MODAL_ACTIVITY -> MAIN_MENU -> RANKED_LEVELS -> RANKED_MODES -> MATCHMAKING
+        auto.g_v.detect_screen_state = mock.Mock(side_effect=[
+            (ScreenState.MODAL_ACTIVITY, 0.99, 1.0),
+            (ScreenState.MODAL_ACTIVITY, 0.99, 1.0),  # re-verify before dismiss
+            (ScreenState.MAIN_MENU, 0.99, 1.0),       # Phase 1 done
+            (ScreenState.MAIN_MENU, 0.99, 1.0),       # Phase 3 re-verify after countdown
+            (ScreenState.RANKED_LEVELS, 0.99, 1.0),   # after clicking Ranked
+            (ScreenState.RANKED_MODES, 0.99, 1.0),    # after clicking Gold
+            (ScreenState.MATCHMAKING, 0.99, 1.0),     # confirmed matchmaking!
+        ])
+        clicks = [s for s in auto._join_game_iter() if isinstance(s, ActionStepClick)]
+        self.assertEqual(len(clicks), 4)  # dismiss modal + Ranked + Gold + 3E
 
 
 class TestUpdaterSecurity(unittest.TestCase):
@@ -596,6 +660,27 @@ class TestUpdaterSecurity(unittest.TestCase):
         with mock.patch.object(sys, 'frozen', False, create=True):
             with self.assertRaises(RuntimeError):
                 u.start_update()
+
+    def test_upstream_overwrite_protection_and_downgrade_guard(self):
+        u_blocked = Updater("https://update.mjcopilot.com")
+        self.assertTrue(u_blocked.is_upstream_blocked())
+        u_blocked.check_update()
+        self.assertEqual(u_blocked.update_status, UpdateStatus.BLOCKED)
+        u_blocked.prepare_update()
+        self.assertEqual(u_blocked.update_status, UpdateStatus.BLOCKED)
+        with mock.patch.object(sys, 'frozen', True, create=True):
+            with self.assertRaises(RuntimeError):
+                u_blocked.start_update()
+
+        u_allowed = Updater("https://update.mjcopilot.com", allow_upstream_update=True)
+        self.assertFalse(u_allowed.is_upstream_blocked())
+        u_allowed.local_version = "0.7.0"
+        u_allowed.web_version = "0.6.0"
+        u_allowed.prepare_update()
+        self.assertEqual(u_allowed.update_status, UpdateStatus.ERROR)
+        with mock.patch.object(sys, 'frozen', True, create=True):
+            with self.assertRaises(RuntimeError):
+                u_allowed.start_update()
 
 
 class TestMjAnalyzer(unittest.TestCase):
@@ -636,6 +721,30 @@ class TestMjAnalyzer(unittest.TestCase):
         self.assertEqual(defense['1m'], ('kabe', '壁'))
         self.assertEqual(defense['1p'], ('suji', '筋'))
         self.assertNotIn('5s', defense)
+
+    def test_3p_ukeire_excludes_2m_to_8m_and_defense_filters_manzu(self):
+        # 13-tile 1-shanten hand with isolated 1m/9m: in 4P, 2m/3m/7m/8m improve shanten; in 3P they don't exist
+        hand13 = ['1m', '9m', '4p', '5p', '6p', '7s', '8s', '9s', '1s', '1s', '1s', 'E', 'E']
+        sh4, tiles4, tot4 = mj_analyzer.calc_ukeire(hand13, is_3p=False)
+        sh3, tiles3, tot3 = mj_analyzer.calc_ukeire(hand13, is_3p=True)
+        self.assertEqual(sh4, sh3)
+        tile_names4 = {t for t, _ in tiles4}
+        tile_names3 = {t for t, _ in tiles3}
+        self.assertTrue({'2m', '3m', '7m', '8m'} & tile_names4)
+        self.assertFalse({'2m', '3m', '4m', '5m', '6m', '7m', '8m'} & tile_names3)
+        self.assertLess(tot3, tot4)
+
+        # In 3P, 1m/9m cannot be suji or kabe via 2m-8m
+        vis = [0] * 34
+        vis[mj_analyzer.TILE_TO_INDEX['2m']] = 4
+        def3 = mj_analyzer.evaluate_defense(
+            tiles=['1m', '1p'],
+            riichi_safe_sets=[{'4m', '4p'}],
+            visible_counts=vis,
+            is_3p=True,
+        )
+        self.assertNotIn('1m', def3)
+        self.assertEqual(def3['1p'], ('suji', '筋'))
 
 
 class TestGameCoachAndIndicators(unittest.TestCase):
@@ -704,7 +813,16 @@ class TestGameCoachAndIndicators(unittest.TestCase):
         }
         hint = format_efficiency_hint(reaction, gi)
         self.assertIn('听牌', hint)
+        self.assertIn('1m(4)', hint)
+        self.assertIn('4m(4)', hint)
         self.assertIn('进张8枚', hint)
+
+        _guide, opts = mjai_reaction_2_guide(reaction, 3)
+        annotated = annotate_options_efficiency(reaction, opts, gi)
+        self.assertEqual(len(annotated), 2)
+        self.assertIn('听', annotated[0][2])
+        self.assertIn('1m(4)', annotated[0][2])
+        self.assertIn('1向', annotated[1][2])
 
         indicators = build_hand_indicators(reaction, gi, lambda x, y: (x * 80.0, y * 80.0), 80.0)
         by_tile = {item['tile']: item for item in indicators}
@@ -720,6 +838,376 @@ class TestGameCoachAndIndicators(unittest.TestCase):
         samples = [auto.get_next_game_delay() for _ in range(20)]
         self.assertTrue(all(2.0 <= s <= 6.0 for s in samples))
         self.assertGreater(max(samples) - min(samples), 0.1)
+
+    def test_entropy_and_right_skewed_delay(self):
+        h_obvious = Automation.calc_decision_entropy([('1m', 0.99), ('2m', 0.01)])
+        h_split2 = Automation.calc_decision_entropy([('1m', 0.50), ('2m', 0.50)])
+        h_split3 = Automation.calc_decision_entropy([('1m', 0.34), ('2m', 0.33), ('3m', 0.33)])
+        self.assertLess(h_obvious, 0.1)
+        self.assertGreater(h_split2, 0.55)
+        self.assertAlmostEqual(h_split3, 1.0, places=2)
+
+        fake_browser = types.SimpleNamespace(width=1280, height=720, is_page_normal=lambda: True)
+        fake_settings = types.SimpleNamespace(
+            delay_random_lower=0.5, delay_random_upper=1.5, auto_retry_interval=1.5,
+        )
+        with mock.patch('game.automation.GameVisual'):
+            auto = Automation(fake_browser, fake_settings)
+        gi = mj_helper.GameInfo(self_seat=0, my_tsumohai='9s')
+        obvious_action = {'type': mj_helper.MjaiType.DAHAI, 'pai': '9s', 'meta_options': [('9s', 0.99), ('1m', 0.01)]}
+        hard_action = {'type': mj_helper.MjaiType.DAHAI, 'pai': '9s', 'meta_options': [('9s', 0.34), ('1m', 0.33), ('2p', 0.33)]}
+        avg_obvious = sum(auto.get_delay(obvious_action, gi) for _ in range(150)) / 150
+        avg_hard = sum(auto.get_delay(hard_action, gi) for _ in range(150)) / 150
+        self.assertGreater(avg_hard, avg_obvious + 0.5)
+
+    def test_auto_join_guardrails_and_end_rank_parsing(self):
+        fake_browser = types.SimpleNamespace(width=1280, height=720, is_page_normal=lambda: True)
+        fake_settings = types.SimpleNamespace(
+            auto_join_game=True,
+            auto_join_max_games=4,
+            auto_join_stop_bad_streak=2,
+            auto_join_rest_every=2,
+            auto_join_rest_minutes_lower=0.1,
+            auto_join_rest_minutes_upper=0.2,
+            auto_retry_interval=1.5,
+        )
+        with mock.patch('game.automation.GameVisual'):
+            auto = Automation(fake_browser, fake_settings)
+
+        # Match 1: 1st place -> streak=0, no rest yet
+        self.assertIsNone(auto.record_match_result(1, 3))
+        self.assertEqual(auto.auto_games_played, 1)
+        self.assertEqual(auto.auto_bad_streak, 0)
+        self.assertFalse(auto._pending_long_rest)
+
+        # Match 2: 3rd/3 (last) -> streak=1, periodic rest scheduled
+        self.assertIsNone(auto.record_match_result(3, 3))
+        self.assertEqual(auto.auto_bad_streak, 1)
+        self.assertTrue(auto._pending_long_rest)
+
+        # Match 3: 3rd/3 (last again) -> streak=2 -> triggers stop-loss!
+        reason = auto.record_match_result(3, 3)
+        self.assertIsNotNone(reason)
+        self.assertFalse(fake_settings.auto_join_game)
+        self.assertIn('风控停机', auto.get_guardrail_status())
+
+        # Max games trigger after reset
+        fake_settings.auto_join_game = True
+        fake_settings.auto_join_max_games = 2
+        auto.reset_auto_join_session()
+        self.assertIsNone(auto.record_match_result(1, 3))
+        reason2 = auto.record_match_result(2, 3)
+        self.assertIsNotNone(reason2)
+        self.assertFalse(fake_settings.auto_join_game)
+
+        # GameState parses final rank and ignores enterGame/syncGame REQ quietly
+        gs = GameState(DummyBot())
+        gs.seat = 2
+        self.assertIsNone(gs.input({'type': liqi.MsgType.REQ, 'method': liqi.LiqiMethod.enterGame, 'data': {}}))
+        gs.ms_game_end_results({
+            'result': {'players': [{'seat': 1}, {'seat': 2}, {'seat': 0}]}
+        })
+        self.assertEqual(gs.last_game_rank, 2)
+        self.assertEqual(gs.last_game_player_count, 3)
+
+    def test_game_state_lock_not_held_during_bot_inference(self):
+        import threading
+        import time
+
+        in_react = threading.Event()
+        allow_finish = threading.Event()
+
+        class BlockingBot(DummyBot):
+            def react_batch(self, input_list):
+                in_react.set()
+                allow_finish.wait(timeout=3.0)
+                return {'type': mj_helper.MjaiType.DAHAI, 'actor': 0, 'pai': '9s'}
+
+        bot = BlockingBot()
+        gs = GameState(bot)
+        gs.seat = 0
+        gs.game_mode = GameMode.MJ4P
+        new_round_msg = {
+            'type': liqi.MsgType.NOTIFY,
+            'method': liqi.LiqiMethod.ActionPrototype,
+            'data': {
+                'name': liqi.LiqiAction.NewRound,
+                'step': 1,
+                'data': {
+                    'chang': 0,
+                    'ju': 0,
+                    'ben': 0,
+                    'liqibang': 0,
+                    'scores': [25000, 25000, 25000, 25000],
+                    'doras': ['1m'],
+                    'tiles': ['1m', '2m', '3m', '4p', '5p', '6p', '7s', '8s', '9s', '1s', '2s', '3s', '1z', '9s'],
+                    'operation': {'seat': 0, 'operationList': [{'type': 1}]},
+                },
+            },
+        }
+        worker = threading.Thread(target=gs.input, args=(new_round_msg,))
+        worker.start()
+        self.assertTrue(in_react.wait(timeout=2.0), "Bot react_batch was not entered")
+
+        # While bot is blocked in inference, GUI reads must NOT block and must see calculating=True
+        t0 = time.perf_counter()
+        self.assertTrue(gs.is_bot_calculating)
+        gi = gs.get_game_info()
+        _disp = gs.get_display_reaction()
+        _pend = gs.get_pending_reaction()
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 0.2, f"GUI read blocked for {elapsed:.3f}s during bot inference")
+        self.assertIsNotNone(gi)
+        self.assertEqual(len(gi.my_tehai), 13)
+
+        allow_finish.set()
+        worker.join(timeout=2.0)
+        self.assertFalse(gs.is_bot_calculating)
+        self.assertEqual(gs.get_pending_reaction()['pai'], '9s')
+
+    def test_build_annotated_guide_caches_and_chinitsu_is_fast(self):
+        import time
+
+        gi = mj_helper.GameInfo(
+            self_seat=0,
+            my_tehai=['1p', '2p', '2p', '3p', '3p', '4p', '4p', '5p', '5p', '6p', '6p', '7p', '8p'],
+            my_tsumohai='9p',
+            visible_counts=[0] * 34,
+        )
+        reaction = {
+            'type': mj_helper.MjaiType.DAHAI,
+            'actor': 0,
+            'pai': '1p',
+            'meta_options': [('1p', 0.55), ('5p', 0.25), ('9p', 0.20)],
+        }
+        with mock.patch('bot_manager.analyze_discard', wraps=mj_analyzer.analyze_discard) as spy:
+            t0 = time.perf_counter()
+            g1, opts1 = build_annotated_guide(reaction, reaction, gi, 3)
+            dt_first = time.perf_counter() - t0
+            self.assertLess(dt_first, 0.5, f"First chinitsu guide took too long: {dt_first:.3f}s")
+            first_calls = spy.call_count
+            # Top-1 tile ('1p') is shared between header & option 0 -> only 3 unique analyze_discard calls
+            self.assertEqual(first_calls, 3)
+
+            # Subsequent 20 polls (50ms GUI + Overlay) must hit cache with 0 extra analyze_discard calls
+            for _ in range(20):
+                g2, opts2 = build_annotated_guide(reaction, reaction, gi, 3)
+                self.assertEqual(g1, g2)
+                self.assertEqual(opts1, opts2)
+            self.assertEqual(spy.call_count, first_calls)
+
+    def test_long_rest_is_interruptible_and_clears_status(self):
+        import time
+
+        fake_browser = types.SimpleNamespace(width=1280, height=720, is_page_normal=lambda: True)
+        fake_settings = types.SimpleNamespace(
+            enable_automation=True,
+            auto_join_game=True,
+            auto_join_rest_minutes_lower=1.0,
+            auto_join_rest_minutes_upper=1.0,
+            auto_join_delay_lower=1.0,
+            auto_join_delay_upper=1.0,
+            auto_retry_interval=1.5,
+        )
+        with mock.patch('game.automation.GameVisual') as mock_gv:
+            mock_gv.return_value.detect_screen_state.return_value = (ScreenState.MAIN_MENU, 0.99, 1.0)
+            auto = Automation(fake_browser, fake_settings)
+        auto._pending_long_rest = True
+
+        task = AutomationTask(fake_browser, "Auto_JoinGame", "test rest")
+        auto._task = task
+        task.start_action_steps(auto._join_game_iter(), None)
+
+        deadline = time.time() + 1.0
+        while auto.auto_rest_until <= time.time() and time.time() < deadline:
+            time.sleep(0.01)
+        self.assertGreater(auto.auto_rest_until, time.time())
+        self.assertIn('局间休息', auto.get_guardrail_status())
+
+        # Stopping must wake the 60s wait immediately and clear auto_rest_until
+        t0 = time.perf_counter()
+        auto.stop_previous()
+        task._thread.join(timeout=1.0)
+        self.assertFalse(task.is_running())
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        self.assertEqual(auto.auto_rest_until, 0.0)
+        self.assertNotIn('局间休息', auto.get_guardrail_status())
+
+        # Entering a manual game clears previous stop-loss banner
+        auto.auto_guardrail_reason = "连吃末位止损 (2局)"
+        auto.on_enter_game()
+        self.assertEqual(auto.auto_guardrail_reason, "")
+
+    def test_version_comparison_different_segment_counts(self):
+        u = Updater("https://example.com")
+        u.local_version = "0.7.0"
+        u.web_version = "1.0"
+        self.assertTrue(u.is_webversion_newer())
+        u.local_version = "1.0"
+        u.web_version = "0.7.0"
+        self.assertFalse(u.is_webversion_newer())
+
+    def test_coach_riichi_declaration_tile_and_post_riichi_tsumogiri(self):
+        coach = GameCoach()
+        gi_pre = mj_helper.GameInfo(bakaze='E', kyoku=1, honba=0, my_tehai=['1m', '2m', '3m', '9p'], my_tsumohai='1p', self_reached=False)
+
+        # 1. Both declare riichi, same declaration tile -> agreed
+        reach_reaction = {
+            'type': mj_helper.MjaiType.REACH,
+            'actor': 0,
+            'meta_options': [('reach', 0.90), ('9p', 0.10)],
+            'reach_dahai': {
+                'type': mj_helper.MjaiType.DAHAI,
+                'actor': 0,
+                'pai': '1p',
+                'meta_options': [('1p', 0.88), ('9p', 0.05)],
+            },
+        }
+        coach.set_pending_decision(reach_reaction, gi_pre)
+        rec_same = coach.evaluate_player_action(mj_helper.MjaiType.REACH, '1p')
+        self.assertIsNotNone(rec_same)
+        self.assertTrue(rec_same.agreed)
+        self.assertFalse(rec_same.is_blunder)
+
+        # 2. Both declare riichi, DIFFERENT declaration tile (5% vs 88%) -> NOT agreed + blunder!
+        coach.set_pending_decision(reach_reaction, gi_pre)
+        rec_diff = coach.evaluate_player_action(mj_helper.MjaiType.REACH, '9p')
+        self.assertIsNotNone(rec_diff)
+        self.assertFalse(rec_diff.agreed)
+        self.assertTrue(rec_diff.is_blunder)
+        self.assertAlmostEqual(rec_diff.ai_prob, 0.88, places=2)
+        self.assertAlmostEqual(rec_diff.player_prob, 0.05, places=2)
+        self.assertEqual(coach.total_decisions, 2)
+        self.assertAlmostEqual(coach.agreement_rate, 0.5)
+
+        # 3. Post-riichi forced tsumogiri (1-option meta or empty meta) -> skipped, does NOT inflate rate
+        gi_post = mj_helper.GameInfo(bakaze='E', kyoku=1, honba=0, my_tehai=['1m', '2m', '3m'], my_tsumohai='7s', self_reached=True)
+        coach.set_pending_decision(
+            {'type': mj_helper.MjaiType.DAHAI, 'pai': '7s', 'tsumogiri': True, 'meta_options': [('7s', 1.0)]},
+            gi_post,
+        )
+        self.assertIsNone(coach.evaluate_player_action(mj_helper.MjaiType.DAHAI, '7s'))
+        coach.set_pending_decision(
+            {'type': mj_helper.MjaiType.DAHAI, 'pai': '7s', 'tsumogiri': True},
+            gi_post,
+        )
+        self.assertIsNone(coach.evaluate_player_action(mj_helper.MjaiType.DAHAI, '7s'))
+        self.assertEqual(coach.total_decisions, 2)
+        self.assertAlmostEqual(coach.agreement_rate, 0.5)
+
+        # 4. Post-riichi genuine choice (tsumogiri vs ankan) -> IS counted
+        coach.set_pending_decision(
+            {'type': mj_helper.MjaiType.DAHAI, 'pai': '7s', 'tsumogiri': True, 'meta_options': [('7s', 0.80), ('kan_select', 0.20)]},
+            gi_post,
+        )
+        rec_choice = coach.evaluate_player_action(mj_helper.MjaiType.DAHAI, '7s')
+        self.assertIsNotNone(rec_choice)
+        self.assertTrue(rec_choice.agreed)
+        self.assertEqual(coach.total_decisions, 3)
+
+    def test_persistent_tenpai_furiten_and_wall_tracking(self):
+        # Resting 13-tile tenpai hand waiting on 1m / 4m
+        hand13 = ['2m', '3m', '4p', '5p', '6p', '7s', '8s', '9s', '1s', '1s', '1s', 'E', 'E']
+        vis = [0] * 34
+        vis[mj_analyzer.TILE_TO_INDEX['1m']] = 4  # 1m is dead (0 left)
+        vis[mj_analyzer.TILE_TO_INDEX['4m']] = 1  # 4m has 3 left
+        info = mj_analyzer.calc_tenpai_info(hand13, vis, furiten_tiles={'1m'})
+        self.assertIsNotNone(info)
+        self.assertEqual(dict(info['waits']), {'1m': 0, '4m': 3})
+        self.assertEqual(info['total_rem'], 3)
+        self.assertTrue(info['is_furiten'])  # Even a dead wait in own river triggers furiten!
+
+        gi = mj_helper.GameInfo(
+            self_seat=0,
+            my_tehai=hand13,
+            my_tsumohai=None,
+            visible_counts=vis,
+            furiten_tiles={'1m'},
+            tiles_left=14,
+        )
+        line, is_fur = format_persistent_tenpai_status(gi)
+        self.assertTrue(is_fur)
+        self.assertIn('1m(0)', line)
+        self.assertIn('4m(3)', line)
+        self.assertIn('共3枚', line)
+        self.assertIn('⚠振听', line)
+        self.assertIn('终盘余牌: 14枚', format_wall_status(gi))
+
+        # GameState tracks tiles_left & temporary vs permanent furiten
+        gs = GameState(DummyBot())
+        gs.seat = 0
+        gs.game_mode = GameMode.MJ4P
+        gs.input({
+            'type': liqi.MsgType.NOTIFY,
+            'method': liqi.LiqiMethod.ActionPrototype,
+            'data': {
+                'name': liqi.LiqiAction.NewRound,
+                'step': 1,
+                'data': {
+                    'chang': 0, 'ju': 1, 'ben': 0, 'liqibang': 0,
+                    'scores': [25000, 25000, 25000, 25000],
+                    'doras': ['9p'],
+                    'leftTileCount': 69,
+                    'tiles': ['2m', '3m', '4p', '5p', '6p', '7s', '8s', '9s', '1s', '1s', '1s', '1z', '1z'],
+                },
+            },
+        })
+        self.assertEqual(gs.get_game_info().tiles_left, 69)
+
+        # Opponent discards 4m -> temp furiten
+        gs.input({
+            'type': liqi.MsgType.NOTIFY,
+            'method': liqi.LiqiMethod.ActionPrototype,
+            'data': {
+                'name': liqi.LiqiAction.DiscardTile,
+                'step': 2,
+                'data': {'seat': 1, 'tile': '4m', 'moqie': False, 'isLiqi': False},
+            },
+        })
+        self.assertIn('4m', gs.get_game_info().furiten_tiles)
+
+        # Self draws 9s (tiles_left ticks to 68) and discards 9s -> temp furiten cleared, 9s in permanent furiten
+        gs.input({
+            'type': liqi.MsgType.NOTIFY,
+            'method': liqi.LiqiMethod.ActionPrototype,
+            'data': {
+                'name': liqi.LiqiAction.DealTile,
+                'step': 3,
+                'data': {'seat': 0, 'tile': '9s', 'leftTileCount': 68},
+            },
+        })
+        self.assertEqual(gs.get_game_info().tiles_left, 68)
+        gs.input({
+            'type': liqi.MsgType.NOTIFY,
+            'method': liqi.LiqiMethod.ActionPrototype,
+            'data': {
+                'name': liqi.LiqiAction.DiscardTile,
+                'step': 4,
+                'data': {'seat': 0, 'tile': '9s', 'moqie': True, 'isLiqi': False},
+            },
+        })
+        fur = gs.get_game_info().furiten_tiles
+        self.assertNotIn('4m', fur)
+        self.assertIn('9s', fur)
+
+    def test_post_riichi_tsumogiri_and_pass_delay_are_brisk(self):
+        fake_browser = types.SimpleNamespace(width=1280, height=720, is_page_normal=lambda: True)
+        fake_settings = types.SimpleNamespace(
+            delay_random_lower=1.0, delay_random_upper=2.0, auto_retry_interval=1.5,
+        )
+        with mock.patch('game.automation.GameVisual'):
+            auto = Automation(fake_browser, fake_settings)
+        gi_riichi = mj_helper.GameInfo(self_seat=0, self_reached=True, my_tsumohai='5p')
+        tsumogiri_action = {'type': mj_helper.MjaiType.DAHAI, 'pai': '5p', 'tsumogiri': True, 'meta_options': [('5p', 1.0)]}
+        for _ in range(50):
+            d = auto.get_delay(tsumogiri_action, gi_riichi)
+            self.assertLessEqual(d, 0.71)
+
+        # Pass (NONE) with obvious choice has no +0.4s fixed penalty
+        pass_action = {'type': mj_helper.MjaiType.NONE, 'meta_options': [('none', 0.98), ('pon', 0.02)]}
+        for _ in range(50):
+            d_pass = auto.get_delay(pass_action, mj_helper.GameInfo(self_seat=0))
+            self.assertLessEqual(d_pass, 2.01)
 
 
 if __name__ == '__main__':

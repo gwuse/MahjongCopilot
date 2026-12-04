@@ -12,6 +12,7 @@ class LanStr:
     AUTO_JOIN_GAME = "Auto Join"
     AUTO_JOIN_TIMER = "Auto Join Timer"
     OPEN_LOG_FILE = "Open Log File"
+    OPEN_REPLAYS = "Replays"
     SETTINGS = "Settings"
     HELP = "Help"
     LOADING = "Loading..."
@@ -21,6 +22,10 @@ class LanStr:
     GAME_INFO = 'Game Info'    
     ON = "On"
     OFF = "Off"
+    PRESET_LABEL = "Preset"
+    PRESETS = ["Custom", "Manual Study", "Human Autoplay", "Fast Pure AI"]
+    QUICK_RANDOM = "Random"
+    WINDOW_TOPMOST = "Pin Top"
     
     # help
     DOWNLOAD_UPDATE = "Download Update"
@@ -32,6 +37,7 @@ class LanStr:
     DOWNLOADING = "Downloading..."
     UNZIPPING = "Unzipping..."
     UPDATE_PREPARED = "Update prepared. Click the button to update and restart."
+    UPDATE_BLOCKED = "Upstream overwrite protection active (auto-update disabled)"
 
     ### Settings
     SAVE = "Save"
@@ -67,6 +73,11 @@ class LanStr:
     AUTO_JOIN_DELAY_RANGE = "Next Game Delay (sec)"
     ENABLE_HUD_INDICATORS = "HUD Prob Bars & Defense"
     ENABLE_COACH_REPLAY = "AI Coach & Auto Replay"
+    ALLOW_UPSTREAM_UPDATE = "Allow Upstream Auto-Update"
+    AUTO_JOIN_MAX_GAMES = "Max Auto Games (0=Off)"
+    AUTO_JOIN_STOP_BAD_STREAK = "Stop on Last-Place Streak"
+    AUTO_JOIN_REST_EVERY = "Rest Every N Games (0=Off)"
+    AUTO_JOIN_REST_RANGE = "Rest Duration (min)"
     GAME_LEVELS = ["Bronze", "Silver", "Gold", "Jade", "Throne"]
     GAME_MODES = ["4-P East","4-P South","3-P East","3-P South"]
     MOUSE_RANDOM_MOVE = "Randomize Move"
@@ -149,6 +160,7 @@ class LanStrZHS(LanStr):
     AUTO_JOIN_GAME = "自动加入"
     AUTO_JOIN_TIMER = "自动加入定时停止"
     OPEN_LOG_FILE = "打开日志文件"
+    OPEN_REPLAYS = "复盘目录"
     SETTINGS = "设置"
     HELP = "帮助"
     LOADING = "加载中..."
@@ -158,6 +170,10 @@ class LanStrZHS(LanStr):
     GAME_INFO = '游戏信息'    
     ON = "开"
     OFF = "关"
+    PRESET_LABEL = "模式预设"
+    PRESETS = ["自定义", "手动学习模式", "拟人挂机模式", "极速纯AI模式"]
+    QUICK_RANDOM = "随机档"
+    WINDOW_TOPMOST = "置顶"
     
     # help
     DOWNLOAD_UPDATE = "下载更新"
@@ -168,7 +184,8 @@ class LanStrZHS(LanStr):
     NO_UPDATE_FOUND = "未发现更新"
     UNZIPPING = "解压中..."
     DOWNLOADING = "下载中..."
-    UPDATE_PREPARED = "更新已准备好。点击按钮更新并重启。"    
+    UPDATE_PREPARED = "更新已准备好。点击按钮更新并重启。"
+    UPDATE_BLOCKED = "已开启防上游覆盖保护（自动更新已锁定）"    
     
     # Settings
     SAVE = "保存"
@@ -205,6 +222,11 @@ class LanStrZHS(LanStr):
     AUTO_JOIN_DELAY_RANGE = "继续下一局延迟(秒)"
     ENABLE_HUD_INDICATORS = "手牌概率柱与防守角标"
     ENABLE_COACH_REPLAY = "一致率/恶手与自动牌谱"
+    ALLOW_UPSTREAM_UPDATE = "允许上游自动更新(关闭防覆盖)"
+    AUTO_JOIN_MAX_GAMES = "最大续局数(0不限)"
+    AUTO_JOIN_STOP_BAD_STREAK = "连吃末位止损局数(0关闭)"
+    AUTO_JOIN_REST_EVERY = "每N局休息一次(0关闭)"
+    AUTO_JOIN_REST_RANGE = "长休息时长范围(分钟)"
     GAME_LEVELS = ["铜之间", "银之间", "金之间", "玉之间", "王座之间"]
     GAME_MODES = ["四人东","四人南","三人东","三人南"]
     MOUSE_RANDOM_MOVE = "鼠标移动随机化"

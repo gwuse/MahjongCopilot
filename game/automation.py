@@ -7,6 +7,7 @@
 # for example, Majsoul before you finish "Chi", another player may "Pon"/"Ron"/..., which cancels your "Chi" action
 
 from dataclasses import dataclass, field
+import math
 import time
 import random
 import threading
@@ -18,7 +19,7 @@ from common.log_helper import LOGGER
 from common.settings import Settings
 from common.utils import UiState, GAME_MODES
 
-from .img_proc import ImgTemp, GameVisual
+from .img_proc import ImgTemp, ScreenState, GameVisual
 from .browser import GameBrowser
 from .game_state import GameInfo, GameState
 
@@ -89,9 +90,16 @@ class Positions:
     
     
     GAMEOVER = [
-        (14.35, 8.12),    # OK button 确定按钮
-        (6.825, 6.8),     # 点击好感度礼物?
+        (14.52, 8.28),    # Gold OK button 终局金色确认按钮
+        (8.00, 5.80),     # Safe neutral area for reward popup 获得奖励安全区域
     ]
+    GAMEOVER_CONFIRM = (14.52, 8.28)        # Bottom-right gold '确认' button
+    ROUND_CONFIRM = (14.60, 8.32)           # Bottom-right blue '(N) 确认' button
+    GAMEOVER_REWARD_SAFE = (8.00, 5.80)     # Center safe area to dismiss '获得奖励'
+    SUBPAGE_BACK = (0.72, 0.65)             # Top-left shield Back arrow (shop/gacha/warehouse)
+    MODAL_SETTINGS_CLOSE = (12.68, 1.46)    # Top-right X on Settings modal
+    MODAL_ACTIVITY_DISMISS = (0.35, 4.50)   # Safe far-left outside margin of Activity modal
+
     MENUS = [
         (11.5, 2.75),   # Ranked 段位场
     ]
@@ -242,7 +250,7 @@ class AutomationTask:
         elif isinstance(step, ActionStepWheel):
             self.executor.mouse_wheel(step.dx, step.dy, True)
         elif isinstance(step, ActionStepDelay):
-            time.sleep(step.delay)
+            self._stop_event.wait(step.delay)
         else:
             raise NotImplementedError(f"Execution not implemented for step type {type(step)}")
         self.last_exe_time = time.time()
@@ -259,19 +267,29 @@ class AutomationTask:
                 op_step = None
             msg = f"Start executing task: {self.name}, {self.desc}"
             LOGGER.debug(msg)
-            for step in action_steps:
-                if self._stop_event.is_set():
-                    LOGGER.debug("Cancel executing %s. Stop event set",self.name)
-                    return                
-                if game_state:  
-                    # check step change
-                    # operation step change indicates there is new liqi operation, and old action has expired
-                    new_step = game_state.last_op_step
-                    if op_step != new_step and not step.ignore_step_change:
-                        LOGGER.debug("Cancel executing %s due to step change(%d -> %d)", self.name, op_step, new_step)
+            try:
+                for step in action_steps:
+                    if self._stop_event.is_set():
+                        LOGGER.debug("Cancel executing %s. Stop event set", self.name)
                         return
-                self.run_step(step)
-            LOGGER.debug("Finished executing task: %s", self.name)
+                    if game_state:
+                        # check step change
+                        # operation step change indicates there is new liqi operation, and old action has expired
+                        new_step = game_state.last_op_step
+                        if op_step != new_step and not step.ignore_step_change:
+                            LOGGER.debug("Cancel executing %s due to step change(%d -> %d)", self.name, op_step, new_step)
+                            return
+                    self.run_step(step)
+                    if self._stop_event.is_set():
+                        LOGGER.debug("Cancel executing %s after step. Stop event set", self.name)
+                        return
+                LOGGER.debug("Finished executing task: %s", self.name)
+            finally:
+                if hasattr(action_steps, 'close'):
+                    try:
+                        action_steps.close()
+                    except Exception:  # pylint: disable=broad-exception-caught
+                        pass
         
         self._thread = threading.Thread(
             target=task,
@@ -299,6 +317,83 @@ class Automation:
         
         self.last_emoji_time:float = 0.0        # timestamp of last emoji sent   
         self._next_lobby_delay:float = self._roll_lobby_retry_delay()
+        # Auto-join risk-control session counters
+        self.auto_games_played:int = 0
+        self.auto_bad_streak:int = 0
+        self.auto_guardrail_reason:str = ""
+        self.auto_rest_until:float = 0.0
+        self._pending_long_rest:bool = False
+
+    def reset_auto_join_session(self) -> None:
+        """Reset risk-control counters when user enables auto-join."""
+        self.auto_games_played = 0
+        self.auto_bad_streak = 0
+        self.auto_guardrail_reason = ""
+        self.auto_rest_until = 0.0
+        self._pending_long_rest = False
+
+    def record_match_result(self, rank:int | None, player_count:int | None) -> str | None:
+        """Update auto-join risk-control state at match end. Returns stop reason if triggered."""
+        if not getattr(self.st, 'auto_join_game', False):
+            return None
+        self.auto_games_played += 1
+        if rank is not None and player_count is not None and player_count >= 2:
+            if rank == player_count:
+                self.auto_bad_streak += 1
+            else:
+                self.auto_bad_streak = 0
+
+        max_games = getattr(self.st, 'auto_join_max_games', 0)
+        if max_games > 0 and self.auto_games_played >= max_games:
+            self.st.auto_join_game = False
+            self.auto_guardrail_reason = f"已达最大续局数 ({self.auto_games_played}/{max_games})"
+            LOGGER.info("Auto-join guardrail triggered: %s", self.auto_guardrail_reason)
+            return self.auto_guardrail_reason
+
+        max_bad = getattr(self.st, 'auto_join_stop_bad_streak', 0)
+        if max_bad > 0 and self.auto_bad_streak >= max_bad:
+            self.st.auto_join_game = False
+            self.auto_guardrail_reason = f"连吃末位止损 ({self.auto_bad_streak}局)"
+            LOGGER.info("Auto-join guardrail triggered: %s", self.auto_guardrail_reason)
+            return self.auto_guardrail_reason
+
+        rest_every = getattr(self.st, 'auto_join_rest_every', 0)
+        if rest_every > 0 and self.auto_games_played % rest_every == 0:
+            self._pending_long_rest = True
+            LOGGER.info("Auto-join guardrail scheduled periodic rest after %d games", self.auto_games_played)
+        return None
+
+    def get_long_rest_seconds(self) -> float:
+        """Return randomized long-rest duration in seconds."""
+        low = getattr(self.st, 'auto_join_rest_minutes_lower', 2.0)
+        high = getattr(self.st, 'auto_join_rest_minutes_upper', 5.0)
+        if high < low:
+            high = low
+        return random.uniform(low, high) * 60.0
+
+    def get_guardrail_status(self) -> str:
+        """Return short guardrail status line for HUD / GUI, or empty string."""
+        if self.auto_guardrail_reason:
+            return f"🛑 风控停机: {self.auto_guardrail_reason}"
+        now = time.time()
+        if self.auto_rest_until > now:
+            rem = int(self.auto_rest_until - now)
+            return f"☕ 局间休息: {rem // 60}m{rem % 60:02d}s"
+        if getattr(self.st, 'auto_join_game', False):
+            parts = []
+            max_g = getattr(self.st, 'auto_join_max_games', 0)
+            if max_g > 0:
+                parts.append(f"局数 {self.auto_games_played}/{max_g}")
+            max_bad = getattr(self.st, 'auto_join_stop_bad_streak', 0)
+            if max_bad > 0:
+                parts.append(f"连末 {self.auto_bad_streak}/{max_bad}")
+            rest_every = getattr(self.st, 'auto_join_rest_every', 0)
+            if rest_every > 0:
+                rem_g = rest_every - (self.auto_games_played % rest_every)
+                parts.append(f"{rem_g}局后休息")
+            if parts:
+                return "🛡 " + " | ".join(parts)
+        return ""
 
     def _roll_lobby_retry_delay(self) -> float:
         """Return a randomized lobby retry interval around auto_retry_interval."""
@@ -333,6 +428,7 @@ class Automation:
             LOGGER.info("Stopping previous action: %s", self._task.name)
             self._task.stop()
             self._task = None
+        self.auto_rest_until = 0.0
             
     def can_automate(self, cancel_on_running:bool=False, limit_state:UiState=None) -> bool:
         """return True if automation conditions met """
@@ -347,46 +443,96 @@ class Automation:
             
         return True
         
+    @staticmethod
+    def calc_decision_entropy(meta_options:list | None) -> float:
+        """Calculate normalized Shannon entropy in [0.0, 1.0] from AI meta_options.
+
+        0.0 means completely obvious (e.g. 100% single choice);
+        ~0.63 means 50/50 two-way split; 1.0 means 3+ way tie.
+        """
+        if not meta_options or len(meta_options) <= 1:
+            return 0.0
+        probs = [float(p) for _k, p in meta_options if p > 0]
+        if len(probs) <= 1:
+            return 0.0
+        total = sum(probs)
+        if total <= 0:
+            return 0.0
+        entropy = 0.0
+        for p in probs:
+            q = p / total
+            if q > 0:
+                entropy -= q * math.log(q)
+        return min(1.0, max(0.0, entropy / math.log(3.0)))
+
+    @staticmethod
+    def sample_right_skewed(lower:float, upper:float, difficulty:float=0.0) -> float:
+        """Sample a human-like right-skewed delay within [lower, upper], shifted by difficulty."""
+        lower = max(0.0, float(lower))
+        upper = max(lower, float(upper))
+        if upper <= lower:
+            return lower
+        # Log-normal mapped smoothly into (0, 1): right-skewed when mu < 0, shifts upward with difficulty
+        mu = -0.45 + 0.70 * max(0.0, min(1.0, difficulty))
+        z = random.lognormvariate(mu, 0.50)
+        frac = z / (1.0 + z)
+        return lower + frac * (upper - lower)
+
     def get_delay(self, mjai_action:dict, gi:GameInfo, subtract:float=0.0):
-        """ return the action initial delay based on action type and game info"""
+        """Return human-like action delay using right-skewed distribution & decision entropy."""
         mjai_type = mjai_action['type']
-        delay = random.uniform(self.st.delay_random_lower, self.st.delay_random_upper)    # base delay        
+        entropy = self.calc_decision_entropy(mjai_action.get('meta_options'))
+        delay = self.sample_right_skewed(
+            self.st.delay_random_lower, self.st.delay_random_upper, difficulty=entropy
+        )
         if mjai_type == MjaiType.DAHAI:
-            # extra time for first round and East
-            if gi.is_first_round and  gi.jikaze  == 'E':
-                delay += 4.5
-                
-            extra_time:float = 0.0
-            
-            # more time for 19 < 28 < others
-            pai = mjai_action['pai']
-            if pai in MJAI_TILES_19 or pai == gi.my_tsumohai :
-                extra_time += 0.0
-            elif pai in MJAI_TILES_28:
-                extra_time += 0.5
+            # Post-riichi forced tsumogiri: brisk natural release without extra thinking penalty
+            if gi.self_reached and entropy <= 0.15:
+                delay = min(delay, random.uniform(0.25, 0.70))
             else:
-                extra_time += random.uniform(0.75, 1.0)            
-            if gi.n_other_reach() > 0:    # extra time for other reach
-                extra_time += random.uniform(0.20, 0.30) * gi.n_other_reach()
-            extra_time = min(extra_time, 3.0)   # cap extra time
-            delay += extra_time
-                                
+                # extra time for first round and East
+                if gi.is_first_round and gi.jikaze == 'E':
+                    delay += random.uniform(4.0, 5.0)
+
+                extra_time:float = 0.0
+                # Difficulty-driven thinking bonus (obvious 99% cut -> ~0s; close 50/50 -> longer pause)
+                if entropy > 0.15:
+                    extra_time += entropy * random.lognormvariate(0.0, 0.35) * 1.15
+
+                # Tile complexity contribution (19/tsumogiri < 28 < middle tiles)
+                pai = mjai_action['pai']
+                if pai in MJAI_TILES_19 or pai == gi.my_tsumohai:
+                    extra_time += 0.0
+                elif pai in MJAI_TILES_28:
+                    extra_time += random.uniform(0.2, 0.35)
+                else:
+                    extra_time += random.uniform(0.45, 0.75)
+
+                if gi.n_other_reach() > 0:    # extra time for other reach
+                    extra_time += random.uniform(0.25, 0.45) * gi.n_other_reach()
+                extra_time = min(extra_time, 3.2)   # cap extra time to fit comfortably in 5s base timer
+                delay += extra_time
+
         elif mjai_type == MjaiType.REACH:
-            delay += 1.0
+            delay += random.uniform(0.7, 1.1)
         elif mjai_type == MjaiType.HORA:
             delay += 0.0
         elif mjai_type == MjaiType.NUKIDORA:
             delay += 0.0
+        elif mjai_type == MjaiType.NONE:    # pass/skip: crisp unless genuinely close decision
+            if entropy > 0.25:
+                delay += entropy * random.uniform(0.20, 0.55)
         elif mjai_type == MjaiType.RYUKYOKU: # more time for RYUKYOKU
-            if gi.jikaze  == 'E':
+            if gi.jikaze == 'E':
                 delay += 1.5
             delay += 2.0
-        else:       # chi/pon/kan/others
-            delay += 0.5
-        
-        subtract = max(0, subtract-0.5)
-        delay = max(0, delay-subtract)    # minimal delay =0
-        # LOGGER.debug("Subtract=%.2f, Delay=%.2f", subtract, delay)
+        else:       # chi/pon/kan
+            delay += 0.3
+            if entropy > 0.2:
+                delay += entropy * random.uniform(0.20, 0.65)
+
+        subtract = max(0, subtract - 0.5)
+        delay = max(0, delay - subtract)    # minimal delay = 0
         return delay
      
         
@@ -497,13 +643,14 @@ class Automation:
             else:
                 change_str = f"{action['pai']} -> {chosen_pai}"
             
-            # generate new action for changed tile
+            # generate new action for changed tile (preserve meta_options for entropy delay)
             tsumogiri = chosen_pai == gi.my_tsumohai
             new_action = {
                 'type': MjaiType.DAHAI,
                 'actor': action['actor'],
                 'pai': chosen_pai,
-                'tsumogiri': tsumogiri
+                'tsumogiri': tsumogiri,
+                'meta_options': options,
             }
             msg = f"Randomized dahai: {change_str} ([{n}] {orig_prob*100:.1f}% -> {prob*100:.1f}%)"
             LOGGER.debug(msg)
@@ -549,11 +696,11 @@ class Automation:
 
         
         idx = random.randint(0, 8)
-        ex, ey = self.to_client_coords(*Positions.EMOJI_BUTTON)
+        ex, ey = self.to_client_coords(*self.jitter_target(*Positions.EMOJI_BUTTON, 0.06, 0.06))
         steps = [ActionStepDelay(random.uniform(1.5, 3.0)), ActionStepMove(ex, ey)]
         steps.append(ActionStepDelay(random.uniform(0.1, 0.2)))
         steps.append(ActionStepClick(80, ex, ey))
-        mx, my = self.to_client_coords(*Positions.EMOJIS[idx])
+        mx, my = self.to_client_coords(*self.jitter_target(*Positions.EMOJIS[idx], 0.15, 0.15))
         steps.append(ActionStepMove(mx, my))
         steps.append(ActionStepDelay(random.uniform(0.1, 0.2)))
         steps.append(ActionStepClick(80, mx, my))
@@ -590,19 +737,20 @@ class Automation:
             dahai_count = len([tile for tile in gi.my_tehai if tile != '?'])
             assert dahai == gi.my_tsumohai, f"tsumogiri but dahai {dahai} != game tsumohai {gi.my_tsumohai}"
             # Majsoul on East first round: 14-tile tehai + no tsumohai
-            if gi.is_first_round and gi.jikaze  == 'E':
+            if gi.is_first_round and gi.jikaze == 'E':
                 x = Positions.TEHAI_X[dahai_count]
                 y = Positions.TEHAI_Y
             else:
                 x = Positions.TEHAI_X[dahai_count] + Positions.TRUMO_SPACE
                 y = Positions.TEHAI_Y
-            steps = self.steps_randomized_move(x, y)         
         else:       # tedashi: find the index and discard
             idx = gi.my_tehai.index(dahai)
             x, y = Positions.TEHAI_X[idx], Positions.TEHAI_Y
-            steps = self.steps_randomized_move(x, y)
-        
-        tx, ty = self.to_client_coords(x, y)
+
+        # Apply safe random click-position offset inside the tile (tile size ~0.78 x 1.15)
+        jx, jy = self.jitter_target(x, y, 0.14, 0.20)
+        steps = self.steps_randomized_move(jx, jy)
+        tx, ty = self.to_client_coords(jx, jy)
         # drag or click to dahai
         if self.st.auto_dahai_drag:
             steps += self.steps_mouse_drag_to_center(tx, ty)
@@ -664,7 +812,7 @@ class Automation:
         for idx, op in enumerate(op_list):
             if op['type'] == mstype_from_mjai:
                 x, y = Positions.BUTTONS[idx]
-                steps += self.steps_randomized_move_click(x,y)
+                steps += self.steps_randomized_move_click(x, y, jitter_x=0.25, jitter_y=0.12)
                 the_op = op
                 break
         if the_op is None:  # something's wrong
@@ -705,12 +853,12 @@ class Automation:
                     if mstype_from_mjai in [MSType.chi, MSType.pon, MSType.daiminkan]:
                         # well, pon/daiminkan only has 1 combination, wouldn't need choosing
                         candidate_idx = int((-(len(combs)/2)+idx+0.5)*2+5)
-                        x,y = Positions.CANDIDATES[candidate_idx]
-                        steps += self.steps_randomized_move_click(x,y)
+                        x, y = Positions.CANDIDATES[candidate_idx]
+                        steps += self.steps_randomized_move_click(x, y, jitter_x=0.12, jitter_y=0.14)
                     elif mstype_from_mjai in [MSType.ankan, MSType.kakan]:
                         candidate_idx = int((-(len(combs)/2)+idx+0.5)*2+3)
-                        x,y = Positions.CANDIDATES_KAN[candidate_idx]
-                        steps += self.steps_randomized_move_click(x,y)
+                        x, y = Positions.CANDIDATES_KAN[candidate_idx]
+                        steps += self.steps_randomized_move_click(x, y, jitter_x=0.12, jitter_y=0.14)
                     return steps
         
         # other mjai types: no additional clicks
@@ -729,6 +877,13 @@ class Automation:
         offset_y = (self.executor.height - 9.0 * scale) / 2.0
         return (offset_x + x * scale, offset_y + y * scale)
     
+    @staticmethod
+    def jitter_target(x:float, y:float, dx:float=0.18, dy:float=0.10) -> tuple[float, float]:
+        """Return target (x, y) with a safe random offset in 16x9 logical coordinates."""
+        jx = max(0.05, min(15.95, x + random.uniform(-dx, dx)))
+        jy = max(0.05, min(8.95, y + random.uniform(-dy, dy)))
+        return (jx, jy)
+
     def steps_randomized_move(self, x:float, y:float) -> list[ActionStep]:
         """ generate list of steps for a randomized mouse move
         Params:
@@ -749,13 +904,14 @@ class Automation:
         steps.append(ActionStepMove(tx, ty, random.randint(2, 5)))
         return steps
     
-    def steps_randomized_move_click(self, x:float, y:float) -> list[ActionStep]:
-        """ generate list of steps for a randomized mouse move and atomic click at target (x, y)
-        Params:
-            x, y: target position in 16x9 resolution"""
-        steps = self.steps_randomized_move(x, y)
+    def steps_randomized_move_click(
+        self, x:float, y:float, jitter_x:float=0.22, jitter_y:float=0.12
+    ) -> list[ActionStep]:
+        """Move and atomically click at target (x, y) with safe random click-position offset."""
+        jx, jy = self.jitter_target(x, y, jitter_x, jitter_y)
+        steps = self.steps_randomized_move(jx, jy)
         steps.append(ActionStepDelay(random.uniform(0.3, 0.5)))
-        tx, ty = self.to_client_coords(x, y)
+        tx, ty = self.to_client_coords(jx, jy)
         steps.append(ActionStepClick(random.randint(60, 100), tx, ty))
         return steps
     
@@ -814,6 +970,7 @@ class Automation:
     def on_enter_game(self):
         """ enter game handler"""
         self.stop_previous()
+        self.auto_guardrail_reason = ""
         self.ui_state = UiState.IN_GAME
 
     def on_end_game(self):
@@ -841,35 +998,87 @@ class Automation:
         self._task.start_action_steps(self._end_game_iter(), None)
         return True
         
+    def _safe_click_if_state(
+        self,
+        expected_state: ScreenState,
+        x: float,
+        y: float,
+        jitter_x: float = 0.25,
+        jitter_y: float = 0.12,
+    ) -> Iterator[ActionStep]:
+        """Move to jittered target, re-verify screen state right before clicking, then atomic click."""
+        jx, jy = self.jitter_target(x, y, jitter_x, jitter_y)
+        for step in self.steps_randomized_move(jx, jy):
+            yield step
+        yield ActionStepDelay(random.uniform(0.18, 0.32))
+        cur_state, _ncc, _mad = self.g_v.detect_screen_state()
+        if cur_state != expected_state:
+            LOGGER.debug(
+                "Screen state changed mid-move (%s -> %s), skipping click at (%.2f, %.2f)",
+                expected_state.name, cur_state.name, jx, jy,
+            )
+            if cur_state == ScreenState.MAIN_MENU:
+                self.ui_state = UiState.MAIN_MENU
+            return
+        tx, ty = self.to_client_coords(jx, jy)
+        yield ActionStepClick(random.randint(60, 100), tx, ty)
+
     def _end_game_iter(self) -> Iterator[ActionStep]:
-        # Generate action steps for exiting a match until main menu is confirmed.
-        # Always delay BEFORE checking MAIN_MENU, and re-verify immediately before clicking
-        # Positions.GAMEOVER[0] (which overlaps the Shop button on the main menu!).
+        """Single-screenshot multi-state machine for exiting end-game screens back to Main Menu."""
+        unknown_streak = 0
         while True:
-            yield ActionStepDelay(random.uniform(1.8, 2.8))
+            yield ActionStepDelay(random.uniform(1.4, 2.2))
 
-            res, diff = self.g_v.comp_temp(ImgTemp.MAIN_MENU)
-            if res:     # stop on main menu
-                LOGGER.debug("Visual sees main menu with diff %.1f", diff)
+            state, ncc, mad = self.g_v.detect_screen_state()
+            LOGGER.debug("EndGame state=%s (ncc=%.3f, mad=%.1f)", state.name, ncc, mad)
+
+            if state in (ScreenState.MAIN_MENU, ScreenState.RANKED_LEVELS, ScreenState.RANKED_MODES):
                 self.ui_state = UiState.MAIN_MENU
                 break
-            LOGGER.debug("EndGame: not main menu yet (diff=%.1f), preparing confirm click", diff)
-
-            x, y = Positions.GAMEOVER[0]
-            for step in self.steps_randomized_move(x, y):
-                yield step
-            yield ActionStepDelay(random.uniform(0.2, 0.35))
-
-            # Re-check right before clicking so a transition completing mid-move never clicks Shop
-            res_before_click, diff2 = self.g_v.comp_temp(ImgTemp.MAIN_MENU)
-            if res_before_click:
-                LOGGER.debug("Visual sees main menu right before click (diff %.1f), skipping gameover click", diff2)
+            if state == ScreenState.MATCHMAKING:
                 self.ui_state = UiState.MAIN_MENU
                 break
 
-            tx, ty = self.to_client_coords(x, y)
-            yield ActionStepClick(random.randint(60, 100), tx, ty)
-            
+            if state == ScreenState.GAMEOVER_CONFIRM:
+                unknown_streak = 0
+                yield from self._safe_click_if_state(
+                    ScreenState.GAMEOVER_CONFIRM, *Positions.GAMEOVER_CONFIRM, jitter_x=0.35, jitter_y=0.12
+                )
+            elif state == ScreenState.ROUND_CONFIRM:
+                unknown_streak = 0
+                yield from self._safe_click_if_state(
+                    ScreenState.ROUND_CONFIRM, *Positions.ROUND_CONFIRM, jitter_x=0.25, jitter_y=0.10
+                )
+            elif state == ScreenState.GAMEOVER_REWARD:
+                unknown_streak = 0
+                for step in self.steps_randomized_move_click(*Positions.GAMEOVER_REWARD_SAFE, jitter_x=0.60, jitter_y=0.40):
+                    yield step
+            elif state == ScreenState.MODAL_SETTINGS:
+                unknown_streak = 0
+                yield from self._safe_click_if_state(
+                    ScreenState.MODAL_SETTINGS, *Positions.MODAL_SETTINGS_CLOSE, jitter_x=0.06, jitter_y=0.06
+                )
+            elif state == ScreenState.MODAL_ACTIVITY:
+                unknown_streak = 0
+                yield from self._safe_click_if_state(
+                    ScreenState.MODAL_ACTIVITY, *Positions.MODAL_ACTIVITY_DISMISS, jitter_x=0.08, jitter_y=0.40
+                )
+            elif state == ScreenState.SUBPAGE_BACK:
+                unknown_streak = 0
+                yield from self._safe_click_if_state(
+                    ScreenState.SUBPAGE_BACK, *Positions.SUBPAGE_BACK, jitter_x=0.08, jitter_y=0.08
+                )
+            else:
+                # UNKNOWN: never blindly click bottom-right (which overlaps Shop/Gacha on Main Menu!)
+                unknown_streak += 1
+                if unknown_streak in (3, 6):
+                    LOGGER.debug("EndGame UNKNOWN x%d, clicking safe neutral area", unknown_streak)
+                    for step in self.steps_randomized_move_click(*Positions.GAMEOVER_REWARD_SAFE, jitter_x=0.60, jitter_y=0.40):
+                        yield step
+                elif unknown_streak >= 10:
+                    LOGGER.warning("EndGame remained UNKNOWN for %d checks, pausing end-game loop", unknown_streak)
+                    return
+
     def automate_join_game(self):
         """ Automate join next game """
         if not self.can_automate():
@@ -883,54 +1092,129 @@ class Automation:
         return True
     
     def _join_game_iter(self) -> Iterator[ActionStep]:
-        # generate action steps for joining next game
-        
-        while True:     # Wait for main menu
-            res, diff = self.g_v.comp_temp(ImgTemp.MAIN_MENU)
-            if res:
-                LOGGER.debug("Visual sees main menu with diff %.1f", diff)
+        """Closed-loop single-screenshot multi-state machine for joining the next ranked match."""
+        # Phase 1: Wait until in a ready lobby state (self-healing modals / accidental subpages)
+        unknown_wait = 0
+        while True:
+            state, ncc, mad = self.g_v.detect_screen_state()
+            LOGGER.debug("JoinGame wait state=%s (ncc=%.3f, mad=%.1f)", state.name, ncc, mad)
+            if state == ScreenState.MATCHMAKING:
+                LOGGER.info("Already in matchmaking queue, skipping join clicks.")
+                return
+            if state in (ScreenState.MAIN_MENU, ScreenState.RANKED_LEVELS, ScreenState.RANKED_MODES):
                 self.ui_state = UiState.MAIN_MENU
                 break
+            if state == ScreenState.MODAL_SETTINGS:
+                yield from self._safe_click_if_state(
+                    ScreenState.MODAL_SETTINGS, *Positions.MODAL_SETTINGS_CLOSE, jitter_x=0.06, jitter_y=0.06
+                )
+            elif state == ScreenState.MODAL_ACTIVITY:
+                yield from self._safe_click_if_state(
+                    ScreenState.MODAL_ACTIVITY, *Positions.MODAL_ACTIVITY_DISMISS, jitter_x=0.08, jitter_y=0.40
+                )
+            elif state == ScreenState.SUBPAGE_BACK:
+                yield from self._safe_click_if_state(
+                    ScreenState.SUBPAGE_BACK, *Positions.SUBPAGE_BACK, jitter_x=0.08, jitter_y=0.08
+                )
+            elif state == ScreenState.GAMEOVER_CONFIRM:
+                yield from self._safe_click_if_state(
+                    ScreenState.GAMEOVER_CONFIRM, *Positions.GAMEOVER_CONFIRM, jitter_x=0.35, jitter_y=0.12
+                )
+            elif state == ScreenState.GAMEOVER_REWARD:
+                for step in self.steps_randomized_move_click(*Positions.GAMEOVER_REWARD_SAFE, jitter_x=0.60, jitter_y=0.40):
+                    yield step
+            elif state == ScreenState.ROUND_CONFIRM:
+                yield from self._safe_click_if_state(
+                    ScreenState.ROUND_CONFIRM, *Positions.ROUND_CONFIRM, jitter_x=0.25, jitter_y=0.10
+                )
+            else:
+                unknown_wait += 1
+                if unknown_wait >= 12:
+                    LOGGER.debug("JoinGame wait timed out on UNKNOWN screen, yielding back")
+                    return
             yield ActionStepDelay(random.uniform(0.6, 1.4))
+
+        # Phase 2: Periodic long rest guardrail if scheduled after completing N matches
+        if self._pending_long_rest:
+            self._pending_long_rest = False
+            rest_sec = self.get_long_rest_seconds()
+            rest_until = time.time() + rest_sec
+            self.auto_rest_until = rest_until
+            LOGGER.info("Guardrail periodic rest: waiting %.1fs before joining next game...", rest_sec)
+            try:
+                yield ActionStepDelay(rest_sec)
+            finally:
+                if self.auto_rest_until == rest_until:
+                    self.auto_rest_until = 0.0
+            if getattr(self.st, 'auto_join_game', True) is False:
+                LOGGER.info("Auto-join disabled during periodic rest, aborting join")
+                return
 
         # Randomized cooldown countdown before queueing the next match
         next_delay = self.get_next_game_delay()
         LOGGER.info("Waiting %.2fs before joining next game...", next_delay)
         yield ActionStepDelay(next_delay)
 
-        # Re-verify still on main menu after countdown before clicking Ranked
-        still_menu, diff = self.g_v.comp_temp(ImgTemp.MAIN_MENU)
-        if not still_menu:
-            LOGGER.debug("Left main menu during join countdown (diff=%.1f), aborting join click", diff)
+        if getattr(self.st, 'auto_join_game', True) is False:
+            LOGGER.info("Auto-join disabled during join countdown, aborting join")
             return
-        
-        # click on Ranked Mode
-        x,y = Positions.MENUS[0]
-        for step in self.steps_randomized_move_click(x,y):
-            yield step
-        yield ActionStepDelay(random.uniform(0.8, 1.6))
-        
-        # click on level        
-        if self.st.auto_join_level >= 3:  # jade/throne requires mouse wheel
-            wx,wy = Positions.LEVELS[1]         # wheel at this position
-            for step in self.steps_randomized_move(wx,wy):
+
+        # Phase 3: Closed-loop step-by-step navigation (verify each screen before clicking!)
+        state, _ncc, _mad = self.g_v.detect_screen_state()
+        if state == ScreenState.MATCHMAKING:
+            LOGGER.info("Already in matchmaking queue after countdown.")
+            return
+        if state not in (ScreenState.MAIN_MENU, ScreenState.RANKED_LEVELS, ScreenState.RANKED_MODES):
+            LOGGER.debug("Left lobby during join countdown (state=%s), aborting join click", state.name)
+            return
+
+        # Step A: MAIN_MENU -> click Ranked
+        if state == ScreenState.MAIN_MENU:
+            for step in self.steps_randomized_move_click(*Positions.MENUS[0], jitter_x=0.45, jitter_y=0.18):
                 yield step
-            yield ActionStepDelay(random.uniform(0.5, 0.9))
-            for step in self.steps_random_wheels(0, 1000):
+            yield ActionStepDelay(random.uniform(0.8, 1.5))
+            state, _ncc, _mad = self.g_v.detect_screen_state()
+            if state == ScreenState.MATCHMAKING:
+                return
+            if state not in (ScreenState.RANKED_LEVELS, ScreenState.RANKED_MODES):
+                LOGGER.debug("Expected RANKED_LEVELS after clicking Ranked, got %s; aborting", state.name)
+                return
+
+        # Step B: RANKED_LEVELS -> scroll if Jade/Throne, then click level
+        if state == ScreenState.RANKED_LEVELS:
+            if self.st.auto_join_level >= 3:  # jade/throne requires mouse wheel
+                wx, wy = self.jitter_target(*Positions.LEVELS[1], 0.35, 0.15)
+                for step in self.steps_randomized_move(wx, wy):
+                    yield step
+                yield ActionStepDelay(random.uniform(0.5, 0.9))
+                for step in self.steps_random_wheels(0, 1000):
+                    yield step
+                yield ActionStepDelay(random.uniform(0.5, 1.0))
+            for step in self.steps_randomized_move_click(
+                *Positions.LEVELS[self.st.auto_join_level], jitter_x=0.45, jitter_y=0.16
+            ):
                 yield step
-            yield ActionStepDelay(random.uniform(0.5, 1))                
-        x,y = Positions.LEVELS[self.st.auto_join_level]
-        for step in self.steps_randomized_move_click(x,y):
-            yield step        
-        yield ActionStepDelay(random.uniform(0.8, 1.5))
-        
-        # click on mode
-        mode_idx = GAME_MODES.index(self.st.auto_join_mode)
-        x,y = Positions.MODES[mode_idx]
-        for step in self.steps_randomized_move_click(x,y):
-            yield step
-        # Brief cooldown while entering matchmaking queue so decide_lobby_action won't re-trigger immediately
-        yield ActionStepDelay(random.uniform(4.0, 6.0))
+            yield ActionStepDelay(random.uniform(0.8, 1.5))
+            state, _ncc, _mad = self.g_v.detect_screen_state()
+            if state == ScreenState.MATCHMAKING:
+                return
+            if state != ScreenState.RANKED_MODES:
+                LOGGER.debug("Expected RANKED_MODES after clicking level, got %s; aborting", state.name)
+                return
+
+        # Step C: RANKED_MODES -> click mode and verify MATCHMAKING
+        if state == ScreenState.RANKED_MODES:
+            mode_idx = GAME_MODES.index(self.st.auto_join_mode)
+            for step in self.steps_randomized_move_click(
+                *Positions.MODES[mode_idx], jitter_x=0.45, jitter_y=0.16
+            ):
+                yield step
+            yield ActionStepDelay(random.uniform(1.0, 1.8))
+            final_state, _ncc, _mad = self.g_v.detect_screen_state()
+            if final_state == ScreenState.MATCHMAKING:
+                LOGGER.info("Confirmed matchmaking queue active.")
+            # Brief cooldown while entering matchmaking queue so decide_lobby_action won't re-trigger immediately
+            yield ActionStepDelay(random.uniform(3.0, 4.5))
     
     def decide_lobby_action(self):
         """ decide what "lobby action" to execute based on current state."""

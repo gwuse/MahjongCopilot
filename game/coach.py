@@ -113,27 +113,60 @@ class GameCoach:
 
         ai_type = reaction.get('type')
         ai_pai = reaction.get('pai')
-        if ai_type == MjaiType.REACH and 'reach_dahai' in reaction:
-            ai_display_pai = reaction['reach_dahai'].get('pai')
-        else:
-            ai_display_pai = ai_pai
+        reach_dahai = reaction.get('reach_dahai') if isinstance(reaction.get('reach_dahai'), dict) else None
+        ai_reach_pai = reach_dahai.get('pai') if (ai_type == MjaiType.REACH and reach_dahai) else None
+        ai_display_pai = ai_reach_pai if ai_type == MjaiType.REACH else ai_pai
 
         meta_options = reaction.get('meta_options') or []
+
+        # Skip forced single-option turns (e.g. post-riichi forced tsumogiri) so they don't inflate agreement rate
+        if meta_options and len(meta_options) <= 1 and actual_type == ai_type and ai_type != MjaiType.REACH:
+            return None
+        if gi.self_reached and ai_type == MjaiType.DAHAI and actual_type == MjaiType.DAHAI:
+            # After riichi, discarding can only be a real decision if a non-discard alternative (e.g. ankan/hora/nukidora) existed
+            if len(meta_options) <= 1:
+                return None
+
         ai_prob = _lookup_option_prob(meta_options, ai_type, ai_pai)
         if ai_prob == 0.0 and meta_options:
             ai_prob = float(meta_options[0][1])
 
+        has_meta_for_blunder = bool(meta_options)
+
         # Determine exact agreement
         if ai_type == MjaiType.DAHAI:
             agreed = (actual_type == MjaiType.DAHAI and actual_pai == ai_pai)
+            player_prob = ai_prob if agreed else _lookup_option_prob(meta_options, actual_type, actual_pai)
+        elif ai_type == MjaiType.REACH:
+            if actual_type != MjaiType.REACH:
+                agreed = False
+                player_prob = _lookup_option_prob(meta_options, actual_type, actual_pai)
+            elif ai_reach_pai is not None and actual_pai is not None:
+                agreed = (actual_pai == ai_reach_pai)
+                if agreed:
+                    player_prob = ai_prob
+                else:
+                    reach_meta = (reach_dahai.get('meta_options') or []) if reach_dahai else []
+                    if reach_meta:
+                        ai_prob = _lookup_option_prob(reach_meta, MjaiType.DAHAI, ai_reach_pai)
+                        if ai_prob == 0.0:
+                            ai_prob = float(reach_meta[0][1])
+                        player_prob = _lookup_option_prob(reach_meta, MjaiType.DAHAI, actual_pai)
+                        has_meta_for_blunder = True
+                    else:
+                        player_prob = 0.0
+                        has_meta_for_blunder = False
+            else:
+                agreed = True
+                player_prob = ai_prob
         else:
             agreed = (actual_type == ai_type)
+            player_prob = ai_prob if agreed else _lookup_option_prob(meta_options, actual_type, actual_pai)
 
-        player_prob = ai_prob if agreed else _lookup_option_prob(meta_options, actual_type, actual_pai)
-        prob_drop = max(0.0, ai_prob - player_prob)
+        prob_drop = max(0.0, ai_prob - player_prob) if has_meta_for_blunder else 0.0
         is_blunder = (
             not agreed
-            and bool(meta_options)
+            and has_meta_for_blunder
             and prob_drop >= self.BLUNDER_DROP_THRESHOLD
             and player_prob <= self.BLUNDER_PLAYER_PROB_MAX
         )

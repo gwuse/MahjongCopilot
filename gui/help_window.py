@@ -70,8 +70,12 @@ class HelpWindow(tk.Toplevel):
     def _start_update(self):
         LOGGER.info("Starting update process. will kill program and restart.")
         self.update_button.configure(state=tk.DISABLED)
-        if messagebox.askokcancel(self.st.lan().START_UPDATE, self.st.lan().UPDATE_PREPARED):
-            self.updater.start_update()
+        if messagebox.askokcancel(self.st.lan().START_UPDATE, self.st.lan().UPDATE_PREPARED, parent=self):
+            try:
+                self.updater.start_update()
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                LOGGER.warning("Start update failed: %s", e)
+                messagebox.showerror(self.st.lan().START_UPDATE, str(e), parent=self)
             
     
     def _refresh_ui(self):
@@ -112,7 +116,12 @@ class HelpWindow(tk.Toplevel):
                 self.update_button.configure(
                     text=lan.START_UPDATE,
                     state=tk.NORMAL,
-                    command = self.updater.start_update)
+                    command = self._start_update)
+            case UpdateStatus.BLOCKED:
+                self.update_str_var.set(lan.UPDATE_BLOCKED)
+                self.update_button.configure(
+                    text=lan.CHECK_FOR_UPDATE,
+                    state=tk.DISABLED)
             case UpdateStatus.ERROR:
                 self.update_str_var.set(str(self.updater.update_exception))
                 self.update_button.configure(

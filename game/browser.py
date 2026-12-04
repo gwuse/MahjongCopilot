@@ -147,29 +147,56 @@ class GameBrowser:
                     return
 
             try:
-                self.page = self.context.new_page()
-                self.page.goto(url)
+                # Reuse persistent context's initial page to avoid leaving a stray blank tab
+                self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
+                for attempt in range(2):
+                    try:
+                        self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                        break
+                    except Exception as nav_err:
+                        if attempt == 0:
+                            LOGGER.warning("Initial page.goto failed (%s), retrying...", nav_err)
+                            time.sleep(0.8)
+                        else:
+                            raise
             except Exception as e:
-                LOGGER.error('Error opening page. Check if certificate is installed. \n%s',e)
-
-            # # Do not allow new page tab
-            # def on_page(page:Page):
-            #     LOGGER.info("Closing additional page. Only one Majsoul page is allowed")
-            #     page.close()
-
-            # if not enable_extensions:
-            #     self.context.on("page", on_page)
+                LOGGER.error('Error opening page. Check if certificate is installed. \n%s', e)
 
             self._clear_action_queue()
             # keep running actions until stop event is set
             while self._stop_event.is_set() is False:
                 self.fps_counter.frame()
-                try:        # test if page is stil alive
+                try:        # test if page is still alive
+                    if self.page is None or self.page.is_closed():
+                        open_pages = [p for p in self.context.pages if not p.is_closed()] if self.context else []
+                        if open_pages:
+                            LOGGER.info("Active page closed; adopting remaining open browser tab.")
+                            self.page = open_pages[-1]
+                            self._canvas_id = None
+                            self._cdp_session = None
+                            self._last_update_time = 0
+                        else:
+                            LOGGER.info("All browser pages closed. exiting browser thread.")
+                            break
+
                     if time.time() - self._last_update_time > 1:
-                        self._page_title = self.page.title()
-                        # check zoom level
-                        self.zoomlevel_check = self.page.evaluate("() => window.devicePixelRatio")
-                        self._last_update_time = time.time()
+                        try:
+                            title = self.page.title()
+                            self._page_title = title if title else (self._page_title or "Majsoul")
+                            # check zoom level
+                            self.zoomlevel_check = self.page.evaluate("() => window.devicePixelRatio")
+                            self._last_update_time = time.time()
+                        except TargetClosedError:
+                            if self.page.is_closed():
+                                continue
+                            raise
+                        except Exception as nav_e:
+                            # Transient error during page navigation/redirect; do NOT kill browser thread
+                            LOGGER.debug("Transient page check error (ignoring): %s", nav_e)
+                            self._last_update_time = time.time()
+                except TargetClosedError:
+                    LOGGER.info("Browser target closed. exiting.")
+                    break
                 except Exception as e:
                     LOGGER.warning("Page error %s. exiting.", e)
                     break
@@ -186,7 +213,7 @@ class GameBrowser:
             # stop event is set: close browser
             LOGGER.debug("Closing browser")
             try:
-                if self.page.is_closed() is False:
+                if self.page and self.page.is_closed() is False:
                     self.page.close()
                 if self.context:
                     self.context.close()
@@ -430,13 +457,16 @@ class GameBrowser:
         box_left = int(self.width * 0.14)  # Distance from the left
         return (font_size, line_space, min_box_width, initial_box_height, box_top, box_left)
 
-    def _action_overlay_update_guide(self, line1: str, option_title: str, options: list[tuple[str, float]]):
+    def _action_overlay_update_guide(self, line1: str, option_title: str, options: list):
         if not self.is_overlay_working():
             return
 
         font_size, line_space, min_box_width, initial_box_height, box_top, box_left = self._overlay_text_params()
         if options:
-            options_data = [[text, f"{perc*100:4.0f}%"] for text, perc in options]
+            options_data = [
+                [opt[0], f"{opt[1]*100:4.0f}%", opt[2] if len(opt) > 2 else ""]
+                for opt in options
+            ]
         else:
             options_data = []
 
@@ -451,24 +481,40 @@ class GameBrowser:
                 return;
             }}
             const ctx = canvas.getContext('2d');
+            const options = {js_options_data};
 
-            // Measure the first line of text to determine box width
+            // Measure first line & option rows to determine box width cleanly
             ctx.font = "{font_size * 2}px Arial";
             const firstLineMetrics = ctx.measureText({js_line1});
-            let box_width = Math.max(firstLineMetrics.width + {font_size}*2, {min_box_width}); // set minimal width
+            let box_width = Math.max(firstLineMetrics.width + {font_size}*2, {min_box_width});
+
+            ctx.font = "{font_size}px Arial";
+            const percX = {box_left} + {font_size}*10.5;
+            const effX = {box_left} + {font_size}*14.5;
+            options.forEach(option => {{
+                const [text, perc, eff] = option;
+                const rowEnd = eff
+                    ? (effX - {box_left}) + ctx.measureText(eff).width + {font_size}
+                    : (percX - {box_left}) + ctx.measureText(perc).width + {font_size};
+                if (rowEnd > box_width) {{
+                    box_width = rowEnd;
+                }}
+            }});
+            const maxAllowedW = Math.max({min_box_width}, {self.width} - {box_left} - {font_size});
+            box_width = Math.min(box_width, maxAllowedW);
             let box_height = {initial_box_height}; // Pre-defined box height based on number of lines
             
             // Clear the drawing area
             ctx.clearRect({box_left}, {box_top}, {self.width}-{box_left}, {initial_box_height});            
             // Draw the semi-transparent background box
-            ctx.clearRect({box_left}, {box_top}, box_width, box_height);
-            ctx.fillStyle = "rgba(0, 0, 0, 0.5)";
+            ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
             ctx.fillRect({box_left}, {box_top}, box_width, box_height);
 
             // Reset font to draw the first line
+            ctx.font = "{font_size * 2}px Arial";
             ctx.fillStyle = "#FFFFFF";
             ctx.textBaseline = "top";
-            ctx.fillText({js_line1}, {box_left} + {font_size}, {box_top} + {line_space} * 2);
+            ctx.fillText({js_line1}, {box_left} + {font_size}, {box_top} + {line_space} * 2, box_width - {font_size}*2);
 
             // Adjust y-position for the subtitle and option lines
             let yPos = {box_top} + {font_size * 2} + {line_space} * 4; // Position after the first line
@@ -478,15 +524,17 @@ class GameBrowser:
             ctx.fillText({js_option_title}, {box_left} + {font_size}*2, yPos);
             yPos += {font_size} + {line_space}; // Adjust yPos for option lines
 
-            // Draw each option line
-            const options = {js_options_data};
+            // Draw each option line (tile, probability, optional efficiency comparison)
             options.forEach(option => {{
-                const [text, perc] = option;
-                ctx.fillText(text, {box_left} + {font_size}*2, yPos); // Draw option text
-                // Calculate right-aligned percentage position and draw
-                const percWidth = ctx.measureText(perc).width;
-                ctx.fillText(perc, {box_left} + {font_size}*11, yPos);
-                yPos += {font_size} + {line_space}; // Adjust yPos for the next line
+                const [text, perc, eff] = option;
+                ctx.fillStyle = "#FFFFFF";
+                ctx.fillText(text, {box_left} + {font_size}*2, yPos);
+                ctx.fillText(perc, percX, yPos);
+                if (eff) {{
+                    ctx.fillStyle = "#AEE6FF";
+                    ctx.fillText(eff, effX, yPos, Math.max(40, box_width - (effX - {box_left}) - {font_size}*0.5));
+                }}
+                yPos += {font_size} + {line_space};
             }});
         }})();"""
         self.page.evaluate(js_code)
@@ -566,7 +614,17 @@ class GameBrowser:
             ctx.textAlign = "right";
 
             lines.forEach((line, index) => {{
-                ctx.fillStyle = line.startsWith('⚠') ? "#FFD54F" : "#FFFFFF";
+                if (line.includes('⚠振听')) {{
+                    ctx.fillStyle = "#FF6E6E";
+                }} else if (line.startsWith('🀄')) {{
+                    ctx.fillStyle = "#69F0AE";
+                }} else if (line.startsWith('🧱 终盘')) {{
+                    ctx.fillStyle = "#FFAB40";
+                }} else if (line.startsWith('⚠')) {{
+                    ctx.fillStyle = "#FFD54F";
+                }} else {{
+                    ctx.fillStyle = "#FFFFFF";
+                }}
                 ctx.fillText(line, boxRight - padX, by + padY + lineHeight * index, bw - padX * 2);
             }});
             ctx.textAlign = "start";

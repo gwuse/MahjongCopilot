@@ -275,6 +275,9 @@ class GameInfo:
     is_first_round:bool = False     # if self first round has not passed
     visible_counts:list[int] = field(default_factory=lambda: [0]*34)      # 34-tile visible counts
     riichi_safe_sets:list[set[str]] = field(default_factory=list)         # safe tile sets per riichi opponent
+    is_3p:bool = False              # True when playing 3-player mahjong (2m-8m excluded)
+    tiles_left:int | None = None    # Remaining live wall tile count
+    furiten_tiles:set[str] = field(default_factory=set)                   # Normalized tiles causing furiten if waited on
     
     def n_other_reach(self) -> int:
         """ number of other players in reach state"""

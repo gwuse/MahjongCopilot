@@ -9,6 +9,7 @@ import re
 import shutil
 import zipfile
 from enum import Enum,auto
+from urllib.parse import urlparse
 import requests
 
 from common.utils import Folder, WEBSITE
@@ -18,6 +19,7 @@ from common.log_helper import LOGGER
 VERSION_FILE = "version"
 UPDATE_FILE = "MahjongCopilot.zip"
 HELP_PATH = r"/help"
+UPSTREAM_UPDATE_HOSTS = ("update.mjcopilot.com",)
 
 """ how to release update:
 - Use Pyinstaller to pack to executables.
@@ -35,14 +37,16 @@ class UpdateStatus(Enum):
     UNZIPPING = auto()
     PREPARED = auto()           # update download/unzipped and ready to apply
     ERROR = auto()
+    BLOCKED = auto()            # upstream overwrite protection active
 
     
 class Updater:
     """ handles version check and update"""
-    def __init__(self, update_url:str):
-        self.urlbase:str = update_url
-        if not self.urlbase.endswith("/"):
+    def __init__(self, update_url:str, allow_upstream_update:bool=False):
+        self.urlbase:str = update_url or ""
+        if self.urlbase and not self.urlbase.endswith("/"):
             self.urlbase += "/"
+        self.allow_upstream_update:bool = bool(allow_upstream_update)
         self.timeout_dl:int = 15
         # read version number from file "version"
         try:
@@ -114,13 +118,27 @@ class Updater:
             return None
     
     
+    def is_upstream_blocked(self) -> bool:
+        """Return True when overwrite protection blocks updates from upstream host."""
+        if self.allow_upstream_update:
+            return False
+        if not self.urlbase:
+            return True
+        host = (urlparse(self.urlbase).hostname or "").lower()
+        return any(host == h or host.endswith("." + h) for h in UPSTREAM_UPDATE_HOSTS)
+
     def check_update(self):
         """ check for update in thread. update web version number"""
+        if self.is_upstream_blocked():
+            self.update_status = UpdateStatus.BLOCKED
+            LOGGER.info("Upstream auto-update blocked by overwrite protection (%s)", self.urlbase)
+            return
+
         def check_ver():
             try:
                 self.update_status = UpdateStatus.CHECKING
                 res = requests.get(self.urlbase + VERSION_FILE, timeout=10)
-                self.web_version = res.text
+                self.web_version = res.text.strip()
                 LOGGER.debug("Check update: Local version=%s, Web version=%s", self.local_version, self.web_version)
                 if self.is_webversion_newer():
                     self.update_status = UpdateStatus.NEW_VERSION
@@ -143,13 +161,12 @@ class Updater:
         """ check if web version is newer than local version"""        
         try:
             if self.web_version:
-                # convert a.b.c to 000a000b000c and compare
-                local_v_int = int(''.join(f"{part:0>4}" for part in self.local_version.split(".")))
-                web_v_int = int(''.join(f"{part:0>4}" for part in self.web_version.split(".")))
-                if web_v_int > local_v_int:
-                    return True
-        except: #pylint:disable=bare-except
+                local_parts = tuple(int(part) for part in self.local_version.strip().split("."))
+                web_parts = tuple(int(part) for part in self.web_version.strip().split("."))
+                return web_parts > local_parts
+        except Exception:  # pylint: disable=broad-exception-caught
             return False
+        return False
         
         
     def download_file(self, fname:str) -> str:
@@ -220,6 +237,14 @@ class Updater:
                         
     def prepare_update(self):
         """ Prepare update in thread: download and unzip file"""
+        if self.is_upstream_blocked():
+            self.update_status = UpdateStatus.BLOCKED
+            self.update_exception = RuntimeError("Upstream auto-update is blocked by overwrite protection.")
+            return
+        if self.web_version != '0' and not self.is_webversion_newer():
+            self.update_status = UpdateStatus.ERROR
+            self.update_exception = RuntimeError("Refusing to download non-newer version.")
+            return
         if sys.platform == "win32":     # check system support
             pass
         else:
@@ -253,6 +278,10 @@ class Updater:
         
     def start_update(self):
         """ Call batch command to start update and then restart main program """
+        if self.is_upstream_blocked():
+            raise RuntimeError("Upstream auto-update is blocked by overwrite protection.")
+        if self.web_version != '0' and not self.is_webversion_newer():
+            raise RuntimeError("Refusing to downgrade or overwrite with non-newer version.")
         if not getattr(sys, 'frozen', False):
             raise RuntimeError("Auto-update is only supported for packaged executables, not source runs.")
         

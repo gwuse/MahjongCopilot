@@ -12,12 +12,14 @@ class Settings:
     """ Settings class to load and save settings to json file"""
     def __init__(self, json_file:str=DEFAULT_SETTING_FILE) -> None:
         self._json_file = json_file
+        self._is_new_config:bool = False
         self._settings_dict:dict = self.load_json()        
         # read settings or set default values
         # variable names must match keys in json, for saving later
 
         # UI settings
         self.update_url:str = self._get_value("update_url", "https://update.mjcopilot.com", self.valid_url) # not shown
+        self.allow_upstream_update:bool = self._get_value("allow_upstream_update", False, self.valid_bool)
         self.auto_launch_browser:bool = self._get_value("auto_launch_browser", False, self.valid_bool)
         self.gui_set_dpi:bool = self._get_value("gui_set_dpi", True, self.valid_bool)
         self.browser_width:int = self._get_value("browser_width", 1280, lambda x: 0 < x < 19999)
@@ -57,9 +59,9 @@ class Settings:
         self.auto_emoji_intervel:float = self._get_value("auto_emoji_intervel", 5.0, lambda x: 1.0 < x < 30.0)
         self.auto_dahai_drag:bool = self._get_value("auto_dahai_drag", True, self.valid_bool)
         self.ai_randomize_choice:int = self._get_value("ai_randomize_choice", 1, lambda x: 0 <= x <= 5)
-        self.delay_random_lower:float = self._get_value("delay_random_lower", 1, lambda x: 0 <= x )
+        self.delay_random_lower:float = self._get_value("delay_random_lower", 0.4, lambda x: 0 <= x )
         self.delay_random_upper:float = self._get_value(
-            "delay_random_upper",max(2, self.delay_random_lower), lambda x: x >= self.delay_random_lower)
+            "delay_random_upper", max(1.2, self.delay_random_lower), lambda x: x >= self.delay_random_lower)
         self.auto_retry_interval:float = self._get_value("auto_retry_interval", 1.5, lambda x: 0.5 < x < 30.0)  # not shown
         
         self.auto_join_game:bool = self._get_value("auto_join_game", False, self.valid_bool)
@@ -69,16 +71,28 @@ class Settings:
         self.auto_join_delay_upper:float = self._get_value(
             "auto_join_delay_upper", max(6.0, self.auto_join_delay_lower),
             lambda x: self.auto_join_delay_lower <= x <= 120)
+        # Auto-join risk control guardrails
+        self.auto_join_max_games:int = self._get_value("auto_join_max_games", 0, lambda x: isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= 200)
+        self.auto_join_stop_bad_streak:int = self._get_value("auto_join_stop_bad_streak", 0, lambda x: isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= 20)
+        self.auto_join_rest_every:int = self._get_value("auto_join_rest_every", 0, lambda x: isinstance(x, int) and not isinstance(x, bool) and 0 <= x <= 50)
+        self.auto_join_rest_minutes_lower:float = self._get_value("auto_join_rest_minutes_lower", 2.0, lambda x: 0.1 <= x <= 60.0)
+        self.auto_join_rest_minutes_upper:float = self._get_value(
+            "auto_join_rest_minutes_upper", max(5.0, self.auto_join_rest_minutes_lower),
+            lambda x: self.auto_join_rest_minutes_lower <= x <= 120.0)
         
         self.save_json()
         LOGGER.info("Settings initialized and saved to %s", self._json_file)
         
     def load_json(self) -> dict:
         """ Load settings from json file into dict"""
+        full = utils.sub_file(".", self._json_file)
         try:
-            full  = utils.sub_file(".", self._json_file)
-            with open(full, 'r',encoding='utf-8') as file:
+            with open(full, 'r', encoding='utf-8') as file:
                 settings_dict:dict = json.load(file)
+        except FileNotFoundError:
+            self._is_new_config = True
+            LOGGER.info("Settings file not found (%s). Initializing with default settings.", full)
+            settings_dict = {}
         except Exception as e:
             LOGGER.warning("Error loading settings. Will use defaults. Error: %s", e)
             settings_dict = {}
@@ -95,6 +109,10 @@ class Settings:
     
     def _get_value(self, key:str, default_value:any, validator:Callable[[any],bool]=None) -> any:
         """ Get value from settings dictionary, or return default_value if error"""
+        if key not in self._settings_dict:
+            if not self._is_new_config:
+                LOGGER.debug("setting '%s' not found, using default value '%s'", key, default_value)
+            return default_value
         try:
             value = self._settings_dict[key]
             if not validator:

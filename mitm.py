@@ -4,6 +4,8 @@ import asyncio
 import logging
 import queue
 import json
+import socket
+import time
 from dataclasses import dataclass
 from urllib.parse import urlparse, parse_qs
 from mitmproxy.http import HTTPFlow
@@ -126,6 +128,8 @@ class MitmController:
         self.proxy_port = port
         self.upstream_proxy = upstream_proxy
         self.mode = mode
+        # Set proxy_str synchronously so browser launch right after start() never sees None
+        self.proxy_str = f"{mode}://127.0.0.1:{port}"
         # Start thread
         self.mitm_thread = threading.Thread(
             name="MitmThread",
@@ -133,6 +137,20 @@ class MitmController:
             daemon=True
         )
         self.mitm_thread.start()
+
+    def wait_ready(self, timeout:float=3.0) -> bool:
+        """Wait until the local MITM proxy port is actively accepting TCP connections."""
+        if not self.proxy_port:
+            return False
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", self.proxy_port), timeout=0.2):
+                    return True
+            except OSError:
+                time.sleep(0.05)
+        LOGGER.warning("MITM proxy port %s did not become ready within %.1fs", self.proxy_port, timeout)
+        return False
     
     @staticmethod
     def _detach_mitm_log_handlers(loop: asyncio.AbstractEventLoop):

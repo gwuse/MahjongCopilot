@@ -15,7 +15,7 @@ import mitm
 import proxinject
 import liqi
 from common.mj_helper import MjaiType, GameInfo, MJAI_TILE_2_UNICODE, ActionUnicode, MJAI_TILES_34, MJAI_AKA_DORAS
-from common.mj_analyzer import analyze_discard, evaluate_defense
+from common.mj_analyzer import analyze_discard, evaluate_defense, calc_tenpai_info
 from common.log_helper import LOGGER
 from common.settings import Settings
 from common.lan_str import LanStr
@@ -128,6 +128,8 @@ class BotManager:
     def start_browser(self):
         """ Start the browser thread, open browser window """
         ms_url = self.st.ms_url
+        if self.mitm_server.is_running():
+            self.mitm_server.wait_ready(timeout=3.0)
         proxy = self.mitm_server.proxy_str
         self.browser.start(ms_url, proxy, self.st.browser_width, self.st.browser_height, self.st.enable_chrome_ext)
     
@@ -182,7 +184,7 @@ class BotManager:
         if not getattr(self.st, 'enable_coach_replay', True):
             return ""
         if self.game_state and self.game_state.coach:
-            return self.game_state.coach.get_status_line()
+            return self.game_state.get_coach_status_line()
         return ""
 
     def get_last_review_summary(self) -> str | None:
@@ -229,12 +231,15 @@ class BotManager:
         """ enable autojoin"""
         LOGGER.debug("Enabling Auto Join")
         self.st.auto_join_game = True
+        self.automation.reset_auto_join_session()
         
         
     def disable_autojoin(self):
         """ disable autojoin"""
         LOGGER.debug("Disabling Auto Join")
         self.st.auto_join_game = False
+        self.automation.auto_rest_until = 0.0
+        self.automation.auto_guardrail_reason = ""
         # stop any lobby tasks
         if self.automation.is_running_execution():
             name, _d = self.automation.running_task_info()
@@ -396,13 +401,16 @@ class BotManager:
             
             elif (liqi_type, liqi_method) == (liqi.MsgType.RES, liqi.LiqiMethod.oauth2Login):
                 # lobby login msg (redact sensitive tokens from log)
-                if self.lobby_flow_id is None:  # record first time in lobby
-                    acct_id = liqimsg.get("data", {}).get("accountId")
-                    LOGGER.info("Lobby login done. accountId=%s, lobby flow ID = %s", acct_id, msg.flow_id)
-                    self.lobby_flow_id = msg.flow_id
-                    self.automation.on_lobby_login(liqimsg)                    
+                acct_id = liqimsg.get("data", {}).get("accountId")
+                if self.lobby_flow_id is not None and self.lobby_flow_id != msg.flow_id:
+                    LOGGER.info(
+                        "Replacing stale lobby flow %s with new login flow %s (accountId=%s)",
+                        self.lobby_flow_id, msg.flow_id, acct_id,
+                    )
                 else:
-                    LOGGER.warning("Lobby flow exists %s, ignoring new lobby flow %s", self.lobby_flow_id, msg.flow_id)
+                    LOGGER.info("Lobby login done. accountId=%s, lobby flow ID = %s", acct_id, msg.flow_id)
+                self.lobby_flow_id = msg.flow_id
+                self.automation.on_lobby_login(liqimsg)
             
             elif (liqi_type, liqi_method) == (liqi.MsgType.REQ, liqi.LiqiMethod.authGame):
                 # Game Start request msg: found game flow, initialize game state
@@ -410,7 +418,10 @@ class BotManager:
                     LOGGER.info("authGame msg: %s", liqimsg)
                     LOGGER.info("Game Started. Game Flow ID=%s", msg.flow_id)
                     self.game_flow_id = msg.flow_id
-                    self.game_state = GameState(self.bot)    # create game state with bot
+                    self.game_state = GameState(
+                        self.bot,
+                        enable_coach_replay=getattr(self.st, 'enable_coach_replay', True),
+                    )    # create game state with bot
                     self.game_state.input(liqimsg)      # authGame -> mjai:start_game, no reaction
                     self.game_exception = None
                     self.automation.on_enter_game()
@@ -452,7 +463,7 @@ class BotManager:
         # End game processes
         # self.game_flow_id = None
         if self.game_state and self.game_state.coach:
-            if self.game_state.coach.last_saved_paths is None:
+            if getattr(self.st, 'enable_coach_replay', True) and self.game_state.coach.last_saved_paths is None:
                 try:
                     self.game_state.coach.save_replay_and_review(
                         self.game_state.game_mode, self.game_state.seat
@@ -462,6 +473,11 @@ class BotManager:
             self.last_review_summary = (
                 self.game_state.coach.last_review_summary
                 or self.game_state.coach.build_review_summary()
+            )
+        if self.game_state and self.game_state.is_game_ended:
+            self.automation.record_match_result(
+                self.game_state.last_game_rank,
+                self.game_state.last_game_player_count,
             )
         self.game_state = None
         if self.browser:    # fix for corner case
@@ -489,10 +505,9 @@ class BotManager:
         gi = self.get_game_info()
 
         if display_reaction:
-            guide, options = mjai_reaction_2_guide(display_reaction, 3, self.st.lan())
-            eff_str = format_efficiency_hint(pending_reaction, gi) if pending_reaction else ""
-            if eff_str:
-                guide = f"{guide}  {eff_str}"
+            guide, options = build_annotated_guide(
+                display_reaction, pending_reaction, gi, 3, self.st.lan()
+            )
             self.browser.overlay_update_guidance(guide, self.st.lan().OPTIONS_TITLE, options)
         else:
             self.browser.overlay_clear_guidance()
@@ -546,6 +561,16 @@ class BotManager:
             line = '🟢' + self.st.lan().READY_FOR_GAME            
         
         lines = [text, model_text, autoplay_text, line]
+        gi = self.get_game_info()
+        wall_line = format_wall_status(gi)
+        if wall_line:
+            lines.append(wall_line)
+        tenpai_line, _is_furiten = format_persistent_tenpai_status(gi)
+        if tenpai_line:
+            lines.append(tenpai_line)
+        guardrail_line = self.automation.get_guardrail_status()
+        if guardrail_line:
+            lines.append(guardrail_line)
         coach_line = self.get_coach_status()
         if coach_line:
             lines.append(coach_line)
@@ -639,8 +664,19 @@ def mjai_reaction_2_guide(reaction:dict, max_options:int=3, lan_str:LanStr=LanSt
     return (action_str, options)
 
 
+def _format_tenpai_waits(ukeire_tiles: list[tuple[str, int]], max_waits: int = 5) -> str:
+    """Format waiting tiles and remaining counts for tenpai display."""
+    if not ukeire_tiles:
+        return "枯"
+    shown = ukeire_tiles[:max_waits]
+    parts = [f"{MJAI_TILE_2_UNICODE.get(t, '')}{t}({cnt})" for t, cnt in shown]
+    if len(ukeire_tiles) > max_waits:
+        parts.append("…")
+    return " ".join(parts)
+
+
 def format_efficiency_hint(reaction: dict | None, gi: GameInfo | None) -> str:
-    """Format shanten & ukeire hint string for a recommended discard."""
+    """Format shanten, ukeire, and tenpai wait details for a recommended discard."""
     if not reaction or not gi or not gi.my_tehai:
         return ""
     target_pai = None
@@ -652,15 +688,218 @@ def format_efficiency_hint(reaction: dict | None, gi: GameInfo | None) -> str:
     if not target_pai:
         return ""
 
-    full_hand = list(gi.my_tehai)
-    if gi.my_tsumohai:
+    full_hand = [t for t in gi.my_tehai if t != '?']
+    if gi.my_tsumohai and gi.my_tsumohai != '?':
         full_hand.append(gi.my_tsumohai)
-    eff = analyze_discard(full_hand, target_pai, gi.visible_counts)
+    is_3p = getattr(gi, 'is_3p', False)
+    eff = analyze_discard(full_hand, target_pai, gi.visible_counts, is_3p=is_3p)
     if not eff:
         return ""
     shanten = eff['shanten']
-    shanten_str = "和牌" if shanten < 0 else ("听牌" if shanten == 0 else f"{shanten}向听")
-    return f"[{shanten_str} 进张{eff['ukeire_total']}枚]"
+    if shanten < 0:
+        return "[和牌]"
+    if shanten == 0:
+        waits_str = _format_tenpai_waits(eff['ukeire_tiles'], max_waits=5)
+        return f"[听牌 {waits_str} 进张{eff['ukeire_total']}枚]"
+    return f"[{shanten}向听 进张{eff['ukeire_total']}枚]"
+
+
+def annotate_options_efficiency(
+    reaction: dict | None,
+    options: list[tuple[str, float]],
+    gi: GameInfo | None,
+) -> list[tuple[str, float, str]]:
+    """Attach per-option shanten / ukeire / tenpai comparison tags to Top-N options."""
+    if not options:
+        return []
+    if not reaction or not gi or not gi.my_tehai:
+        return [(name, prob, "") for name, prob in options]
+
+    meta_options = reaction.get('meta_options') or []
+    full_hand = [t for t in gi.my_tehai if t != '?']
+    if gi.my_tsumohai and gi.my_tsumohai != '?':
+        full_hand.append(gi.my_tsumohai)
+    is_3p = getattr(gi, 'is_3p', False)
+
+    annotated: list[tuple[str, float, str]] = []
+    for idx, (name_str, prob) in enumerate(options):
+        eff_tag = ""
+        if idx < len(meta_options):
+            code = meta_options[idx][0]
+            if code in MJAI_TILES_34 or code in MJAI_AKA_DORAS:
+                eff = analyze_discard(full_hand, code, gi.visible_counts, is_3p=is_3p)
+                if eff:
+                    sh = eff['shanten']
+                    if sh < 0:
+                        eff_tag = "和牌"
+                    elif sh == 0:
+                        waits_str = _format_tenpai_waits(eff['ukeire_tiles'], max_waits=3)
+                        eff_tag = f"听 {waits_str} 共{eff['ukeire_total']}枚"
+                    else:
+                        eff_tag = f"{sh}向 {eff['ukeire_total']}枚"
+        annotated.append((name_str, prob, eff_tag))
+    return annotated
+
+
+_GUIDE_CACHE: dict[tuple, tuple[str, list]] = {}
+_GUIDE_CACHE_MAX = 32
+
+
+def _reaction_cache_token(reaction: dict | None, max_options: int) -> tuple | None:
+    if reaction is None:
+        return None
+    reach_pai = reaction.get('reach_dahai', {}).get('pai') if isinstance(reaction.get('reach_dahai'), dict) else None
+    meta = tuple((k, round(float(v), 4)) for k, v in (reaction.get('meta_options') or [])[:max_options])
+    consumed = tuple(reaction.get('consumed') or ())
+    return (
+        reaction.get('type'),
+        reaction.get('pai'),
+        reaction.get('actor'),
+        reaction.get('target'),
+        consumed,
+        reach_pai,
+        meta,
+    )
+
+
+def build_annotated_guide(
+    display_reaction: dict,
+    pending_reaction: dict | None,
+    gi: GameInfo | None,
+    max_options: int = 3,
+    lan_str: LanStr = LanStr(),
+) -> tuple[str, list]:
+    """Build (guide_str, annotated_options) with caching across 50ms GUI/HUD polls."""
+    cache_key = (
+        _reaction_cache_token(display_reaction, max_options),
+        _reaction_cache_token(pending_reaction, max_options),
+        tuple(gi.my_tehai) if gi and gi.my_tehai else None,
+        gi.my_tsumohai if gi else None,
+        tuple(gi.visible_counts) if gi else None,
+        getattr(gi, 'is_3p', False) if gi else False,
+        max_options,
+        type(lan_str),
+    )
+    cached = _GUIDE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    guide, options = mjai_reaction_2_guide(display_reaction, max_options, lan_str)
+    if pending_reaction and gi and gi.my_tehai:
+        full_hand = [t for t in gi.my_tehai if t != '?']
+        if gi.my_tsumohai and gi.my_tsumohai != '?':
+            full_hand.append(gi.my_tsumohai)
+        is_3p = getattr(gi, 'is_3p', False)
+        per_tile_eff: dict[str, dict | None] = {}
+
+        def _get_eff(tile: str) -> dict | None:
+            if tile not in per_tile_eff:
+                per_tile_eff[tile] = analyze_discard(full_hand, tile, gi.visible_counts, is_3p=is_3p)
+            return per_tile_eff[tile]
+
+        # Header efficiency hint for recommended discard
+        target_pai = None
+        re_type = pending_reaction.get('type')
+        if re_type == MjaiType.DAHAI:
+            target_pai = pending_reaction.get('pai')
+        elif re_type == MjaiType.REACH and 'reach_dahai' in pending_reaction:
+            target_pai = pending_reaction['reach_dahai'].get('pai')
+        if target_pai:
+            eff = _get_eff(target_pai)
+            if eff:
+                shanten = eff['shanten']
+                if shanten < 0:
+                    eff_str = "[和牌]"
+                elif shanten == 0:
+                    waits_str = _format_tenpai_waits(eff['ukeire_tiles'], max_waits=5)
+                    eff_str = f"[听牌 {waits_str} 进张{eff['ukeire_total']}枚]"
+                else:
+                    eff_str = f"[{shanten}向听 进张{eff['ukeire_total']}枚]"
+                guide = f"{guide}  {eff_str}"
+
+        # Per-option efficiency tags (reusing cached discard analysis)
+        meta_options = pending_reaction.get('meta_options') or []
+        annotated: list[tuple[str, float, str]] = []
+        for idx, (name_str, prob) in enumerate(options):
+            eff_tag = ""
+            if idx < len(meta_options):
+                code = meta_options[idx][0]
+                if code in MJAI_TILES_34 or code in MJAI_AKA_DORAS:
+                    eff = _get_eff(code)
+                    if eff:
+                        sh = eff['shanten']
+                        if sh < 0:
+                            eff_tag = "和牌"
+                        elif sh == 0:
+                            waits_str = _format_tenpai_waits(eff['ukeire_tiles'], max_waits=3)
+                            eff_tag = f"听 {waits_str} 共{eff['ukeire_total']}枚"
+                        else:
+                            eff_tag = f"{sh}向 {eff['ukeire_total']}枚"
+            annotated.append((name_str, prob, eff_tag))
+        options = annotated
+
+    result = (guide, options)
+    if len(_GUIDE_CACHE) >= _GUIDE_CACHE_MAX:
+        _GUIDE_CACHE.clear()
+    _GUIDE_CACHE[cache_key] = result
+    return result
+
+
+_TENPAI_CACHE: dict[tuple, tuple[str, bool]] = {}
+_TENPAI_CACHE_MAX = 64
+
+
+def format_wall_status(gi: GameInfo | None) -> str:
+    """Format live wall remaining count string, highlighting late-round endgame."""
+    if not gi or gi.tiles_left is None:
+        return ""
+    if gi.tiles_left <= 16:
+        return f"🧱 终盘余牌: {gi.tiles_left}枚"
+    return f"🧱 余牌: {gi.tiles_left}枚"
+
+
+def format_persistent_tenpai_status(gi: GameInfo | None, max_waits: int = 7) -> tuple[str, bool]:
+    """Return persistent (tenpai_line, is_furiten) whenever current resting hand is tenpai.
+
+    Stays visible across opponents' turns and after riichi, updating live as visible counts change.
+    """
+    if not gi or not gi.my_tehai:
+        return "", False
+    tehai = [t for t in gi.my_tehai if t != '?']
+    if not tehai or len(tehai) % 3 != 1:
+        return "", False
+
+    vis_tuple = tuple(gi.visible_counts) if gi.visible_counts else ()
+    furiten_set = frozenset(getattr(gi, 'furiten_tiles', ()) or ())
+    is_3p = getattr(gi, 'is_3p', False)
+    cache_key = (tuple(tehai), vis_tuple, furiten_set, is_3p, max_waits)
+    cached = _TENPAI_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    info = calc_tenpai_info(
+        tehai,
+        gi.visible_counts if gi.visible_counts else None,
+        furiten_tiles=set(furiten_set),
+        is_3p=is_3p,
+    )
+    if not info or not info['waits']:
+        result = ("", False)
+    else:
+        waits = info['waits']
+        shown = waits[:max_waits]
+        parts = [f"{MJAI_TILE_2_UNICODE.get(t, '')}{t}({cnt})" for t, cnt in shown]
+        if len(waits) > max_waits:
+            parts.append("…")
+        waits_str = " ".join(parts)
+        furiten_tag = " | ⚠振听" if info['is_furiten'] else ""
+        line = f"🀄 听牌: {waits_str} 共{info['total_rem']}枚{furiten_tag}"
+        result = (line, bool(info['is_furiten']))
+
+    if len(_TENPAI_CACHE) >= _TENPAI_CACHE_MAX:
+        _TENPAI_CACHE.clear()
+    _TENPAI_CACHE[cache_key] = result
+    return result
 
 
 def build_hand_indicators(
@@ -695,7 +934,8 @@ def build_hand_indicators(
     if gi.my_tsumohai and gi.my_tsumohai != '?':
         full_hand.append(gi.my_tsumohai)
 
-    defense_map = evaluate_defense(full_hand, gi.riichi_safe_sets, gi.visible_counts) if gi.riichi_safe_sets else {}
+    is_3p = getattr(gi, 'is_3p', False)
+    defense_map = evaluate_defense(full_hand, gi.riichi_safe_sets, gi.visible_counts, is_3p=is_3p) if gi.riichi_safe_sets else {}
 
     tile_w = 0.78 * scaler
     tile_h = 1.15 * scaler

@@ -16,19 +16,22 @@ class SettingsWindow(tk.Toplevel):
         super().__init__(parent)
         self.st = setting
 
-        self.geometry('700x675')
-        self.minsize(700,675)        
+        screen_h = self.winfo_screenheight()
+        init_h = min(660, max(500, screen_h - 110))
+        self.geometry(f'740x{init_h}')
+        self.minsize(680, 480)        
         # self.resizable(False, False)
         # set position: within main window
         parent_x = parent.winfo_x()
         parent_y = parent.winfo_y()
-        self.geometry(f'+{parent_x+10}+{parent_y+10}')
+        self.geometry(f'+{parent_x+10}+{max(10, parent_y+10)}')
 
         # flags
         self.exit_save:bool = False             # save btn clicked
         self.gui_need_reload:bool = False       #  
         self.model_updated:bool = False         # model settings updated
         self.mitm_proxinject_updated:bool = False          # mitm settings updated
+        self.updater_updated:bool = False       # updater policy changed
         
         style = ttk.Style(self)
         GUI_STYLE.set_style_normal(style)
@@ -38,9 +41,35 @@ class SettingsWindow(tk.Toplevel):
     def create_widgets(self):
         """ Create widgets for settings dialog"""
         self.title(self.st.lan().SETTINGS)
-        # Main frame
-        main_frame = ttk.Frame(self, padding="20")
-        main_frame.pack(expand=True, fill="both")        
+
+        # Pack bottom Save/Cancel bar first so it stays pinned even on 1080p@150% screens
+        button_frame = ttk.Frame(self)
+        button_frame.pack(side=tk.BOTTOM, fill=tk.X)
+        cancel_button = ttk.Button(button_frame, text=self.st.lan().CANCEL, command=self._on_cancel)
+        cancel_button.pack(side=tk.LEFT, padx=20, pady=12)
+        save_button = ttk.Button(button_frame, text=self.st.lan().SAVE, command=self._on_save)
+        save_button.pack(side=tk.RIGHT, padx=20, pady=12)
+
+        # Scrollable container for all setting rows
+        scroll_container = ttk.Frame(self)
+        scroll_container.pack(side=tk.TOP, expand=True, fill="both")
+        self._canvas = tk.Canvas(scroll_container, highlightthickness=0)
+        scrollbar = ttk.Scrollbar(scroll_container, orient="vertical", command=self._canvas.yview)
+        self._canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self._canvas.pack(side=tk.LEFT, expand=True, fill="both")
+
+        # Main frame inside canvas
+        main_frame = ttk.Frame(self._canvas, padding="16")
+        self._canvas.create_window((0, 0), window=main_frame, anchor="nw")
+        main_frame.bind(
+            "<Configure>",
+            lambda _e: self._canvas.configure(scrollregion=self._canvas.bbox("all")),
+        )
+        self.bind(
+            "<MouseWheel>",
+            lambda e: self._canvas.yview_scroll(int(-1 * (e.delta / 120)), "units"),
+        )
         
         pad_args = {"padx":(3, 3), "pady":(3, 2)}
         args_label = {"sticky":"e", **pad_args}
@@ -254,6 +283,31 @@ class SettingsWindow(tk.Toplevel):
         tk.Entry(main_frame, textvariable=self.auto_join_delay_upper_var, width=std_wid).grid(row=cur_row, column=2, **args_entry)
 
         cur_row += 1
+        _label = ttk.Label(main_frame, text=self.st.lan().AUTO_JOIN_MAX_GAMES)
+        _label.grid(row=cur_row, column=0, **args_label)
+        self.auto_join_max_games_var = tk.IntVar(value=getattr(self.st, 'auto_join_max_games', 0))
+        tk.Entry(main_frame, textvariable=self.auto_join_max_games_var, width=std_wid).grid(row=cur_row, column=1, **args_entry)
+        _label = ttk.Label(main_frame, text=self.st.lan().AUTO_JOIN_STOP_BAD_STREAK)
+        _label.grid(row=cur_row, column=2, **args_label)
+        self.auto_join_stop_bad_streak_var = tk.IntVar(value=getattr(self.st, 'auto_join_stop_bad_streak', 0))
+        tk.Entry(main_frame, textvariable=self.auto_join_stop_bad_streak_var, width=std_wid).grid(row=cur_row, column=3, **args_entry)
+
+        cur_row += 1
+        _label = ttk.Label(main_frame, text=self.st.lan().AUTO_JOIN_REST_EVERY)
+        _label.grid(row=cur_row, column=0, **args_label)
+        self.auto_join_rest_every_var = tk.IntVar(value=getattr(self.st, 'auto_join_rest_every', 0))
+        tk.Entry(main_frame, textvariable=self.auto_join_rest_every_var, width=std_wid).grid(row=cur_row, column=1, **args_entry)
+        _label = ttk.Label(main_frame, text=self.st.lan().AUTO_JOIN_REST_RANGE)
+        _label.grid(row=cur_row, column=2, **args_label)
+        rest_range_frame = tk.Frame(main_frame)
+        rest_range_frame.grid(row=cur_row, column=3, **args_entry)
+        self.auto_join_rest_lower_var = tk.DoubleVar(value=getattr(self.st, 'auto_join_rest_minutes_lower', 2.0))
+        self.auto_join_rest_upper_var = tk.DoubleVar(value=getattr(self.st, 'auto_join_rest_minutes_upper', 5.0))
+        tk.Entry(rest_range_frame, textvariable=self.auto_join_rest_lower_var, width=6).pack(side=tk.LEFT, padx=(0, 2))
+        ttk.Label(rest_range_frame, text="~").pack(side=tk.LEFT)
+        tk.Entry(rest_range_frame, textvariable=self.auto_join_rest_upper_var, width=6).pack(side=tk.LEFT, padx=(2, 0))
+
+        cur_row += 1
         self.enable_hud_indicators_var = tk.BooleanVar(value=self.st.enable_hud_indicators)
         ttk.Checkbutton(
             main_frame, variable=self.enable_hud_indicators_var,
@@ -264,19 +318,18 @@ class SettingsWindow(tk.Toplevel):
             main_frame, variable=self.enable_coach_replay_var,
             text=self.st.lan().ENABLE_COACH_REPLAY, width=std_wid * 2
         ).grid(row=cur_row, column=2, columnspan=2, **args_entry)
+
+        cur_row += 1
+        self.allow_upstream_update_var = tk.BooleanVar(value=getattr(self.st, 'allow_upstream_update', False))
+        ttk.Checkbutton(
+            main_frame, variable=self.allow_upstream_update_var,
+            text=self.st.lan().ALLOW_UPSTREAM_UPDATE, width=std_wid * 3
+        ).grid(row=cur_row, column=0, columnspan=3, **args_entry)
         
         # tips :Settings
         cur_row += 1
         label_settings = ttk.Label(main_frame, text=self.st.lan().SETTINGS_TIPS, width=std_wid*4)
         label_settings.grid(row=cur_row, column=0, columnspan=4, **args_entry)
-        
-        # Buttons frame
-        button_frame = ttk.Frame(self)
-        button_frame.pack(side=tk.BOTTOM, fill=tk.X)
-        cancel_button = ttk.Button(button_frame, text=self.st.lan().CANCEL, command=self._on_cancel)
-        cancel_button.pack(side=tk.LEFT, padx=20, pady=20)
-        save_button = ttk.Button(button_frame, text=self.st.lan().SAVE, command=self._on_save)
-        save_button.pack(side=tk.RIGHT, padx=20, pady=20)
         
         
     def _on_save(self):
@@ -352,6 +405,30 @@ class SettingsWindow(tk.Toplevel):
             return
         join_delay_lower_new = max(0.0, join_delay_lower_new)
         join_delay_upper_new = max(join_delay_lower_new, join_delay_upper_new)
+        try:
+            max_games_new = max(0, min(200, int(self.auto_join_max_games_var.get())))
+        except Exception:
+            messagebox.showerror("⚠", self.st.lan().AUTO_JOIN_MAX_GAMES, parent=self)
+            return
+        try:
+            stop_bad_new = max(0, min(20, int(self.auto_join_stop_bad_streak_var.get())))
+        except Exception:
+            messagebox.showerror("⚠", self.st.lan().AUTO_JOIN_STOP_BAD_STREAK, parent=self)
+            return
+        try:
+            rest_every_new = max(0, min(50, int(self.auto_join_rest_every_var.get())))
+        except Exception:
+            messagebox.showerror("⚠", self.st.lan().AUTO_JOIN_REST_EVERY, parent=self)
+            return
+        try:
+            rest_lower_new = max(0.1, min(60.0, float(self.auto_join_rest_lower_var.get())))
+            rest_upper_new = max(rest_lower_new, min(120.0, float(self.auto_join_rest_upper_var.get())))
+        except Exception:
+            messagebox.showerror("⚠", self.st.lan().AUTO_JOIN_REST_RANGE, parent=self)
+            return
+        allow_upstream_new = bool(self.allow_upstream_update_var.get())
+        if allow_upstream_new != getattr(self.st, 'allow_upstream_update', False):
+            self.updater_updated = True
         
         # === save new values to setting ===        
         self.st.auto_launch_browser = self.auto_launch_var.get()
@@ -383,8 +460,14 @@ class SettingsWindow(tk.Toplevel):
         self.st.delay_random_upper = delay_upper_new
         self.st.auto_join_delay_lower = join_delay_lower_new
         self.st.auto_join_delay_upper = join_delay_upper_new
+        self.st.auto_join_max_games = max_games_new
+        self.st.auto_join_stop_bad_streak = stop_bad_new
+        self.st.auto_join_rest_every = rest_every_new
+        self.st.auto_join_rest_minutes_lower = rest_lower_new
+        self.st.auto_join_rest_minutes_upper = rest_upper_new
         self.st.enable_hud_indicators = self.enable_hud_indicators_var.get()
         self.st.enable_coach_replay = self.enable_coach_replay_var.get()
+        self.st.allow_upstream_update = allow_upstream_new
         
         self.st.save_json()
         self.exit_save = True

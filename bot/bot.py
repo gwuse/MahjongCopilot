@@ -11,10 +11,13 @@ from common.utils import GameMode, BotNotSupportingMode
 
 
 def reaction_convert_meta(reaction:dict, is_3p:bool=False):
-    """ add meta_options to reaction """
+    """ add meta_options to reaction (and nested reach_dahai if present) """
     if 'meta' in reaction:
         meta = reaction['meta']
         reaction['meta_options'] = meta_to_options(meta, is_3p)
+    reach_dahai = reaction.get('reach_dahai')
+    if isinstance(reach_dahai, dict) and 'meta' in reach_dahai:
+        reach_dahai['meta_options'] = meta_to_options(reach_dahai['meta'], is_3p)
 
 class Bot(ABC):
     """ Bot Interface class

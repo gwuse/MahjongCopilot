@@ -51,6 +51,8 @@ class KyokuState:
         self.player_reach:list = [False]*4  # list of player reach states
         self.visible_counts:list[int] = [0]*34          # visible tiles on table + hand
         self.player_safe_tiles:list[set[str]] = [set() for _ in range(4)]  # genbutsu sets per seat
+        self.recent_other_discards:set[str] = set()     # other players' discards since self's last action (temp furiten)
+        self.tiles_left:int | None = None               # remaining live wall tiles
 
     def add_visible(self, tile:str) -> None:
         idx = TILE_TO_INDEX.get(tile)
@@ -60,15 +62,17 @@ class KyokuState:
 class GameState:
     """ Stores Majsoul game state and processes inputs outputs to/from Bot"""
 
-    def __init__(self, bot:Bot) -> None:
+    def __init__(self, bot:Bot, enable_coach_replay:bool=True) -> None:
         """ 
         params:
-            bot (Bot): Bot implemetation"""
+            bot (Bot): Bot implemetation
+            enable_coach_replay (bool): Whether to auto-save replay/review files on game end"""
 
         self.mjai_bot:Bot = bot         # mjai bot for generating reactions
         if self.mjai_bot is None:
             raise ValueError("Bot is None")
         self._lock = threading.RLock()
+        self.enable_coach_replay:bool = enable_coach_replay
         self.mjai_pending_input_msgs = []   # input msgs to be fed into bot
         self.game_mode:GameMode = None      # Game mode
         
@@ -95,6 +99,8 @@ class GameState:
         self.is_round_started:bool = False
         """ if any new round has started (so game info is available)"""
         self.is_game_ended:bool = False         # if game has ended    
+        self.last_game_rank:int | None = None   # 1-indexed final placement in last game
+        self.last_game_player_count:int | None = None
              
     def get_game_info(self) -> GameInfo:
         """ Return game info snapshot. Return None if N/A"""
@@ -118,6 +124,9 @@ class GameState:
                     is_first_round = self.kyoku_state.first_round,
                     visible_counts = self.kyoku_state.visible_counts.copy(),
                     riichi_safe_sets = riichi_safe_sets,
+                    is_3p = (self.game_mode == GameMode.MJ3P),
+                    tiles_left = self.kyoku_state.tiles_left,
+                    furiten_tiles = set(self.kyoku_state.player_safe_tiles[self.seat]) | set(self.kyoku_state.recent_other_discards),
                 )
                 return gi
             return None
@@ -148,6 +157,11 @@ class GameState:
                 return None
             return self.last_reaction
         
+    def get_coach_status_line(self) -> str:
+        """Thread-safe read of the coach agreement/blunder HUD status line."""
+        with self._lock:
+            return self.coach.get_status_line()
+
     def input(self, liqi_msg: dict) -> dict | None:
         """ Input Majsoul liqi msg for processing and return result MJAI msg if any. 
         
@@ -158,17 +172,19 @@ class GameState:
         """
         with self._lock:
             self.is_bot_calculating = True
-            start_time = time.time()
-            try:
-                reaction = self._input_inner(liqi_msg)
-                time_used = time.time() - start_time
-                if reaction is not None:
+        start_time = time.time()
+        try:
+            reaction = self._input_inner(liqi_msg)
+            time_used = time.time() - start_time
+            if reaction is not None:
+                with self._lock:
                     # Update last_reaction (not none) and set it to pending
                     self.last_reaction = reaction
                     self.last_reaction_pending = True
                     self.last_reaction_time = time_used
-                return reaction
-            finally:
+            return reaction
+        finally:
+            with self._lock:
                 self.is_bot_calculating = False
     
     def _input_inner(self, liqi_msg: dict) -> dict | None:        
@@ -176,28 +192,30 @@ class GameState:
         liqi_method = liqi_msg['method']
         liqi_data = liqi_msg['data']
         
-        # SyncGame
-        if (liqi_method == LiqiMethod.syncGame or liqi_method == LiqiMethod.enterGame) and liqi_type == MsgType.RES:
-            # syncGame: disconnect and reconnect
-            # enterGame: enter game late, while others have started
-            return self.ms_sync_game(liqi_data)
+        # SyncGame / EnterGame
+        if liqi_method == LiqiMethod.syncGame or liqi_method == LiqiMethod.enterGame:
+            if liqi_type == MsgType.RES:
+                # syncGame: disconnect and reconnect
+                # enterGame: enter game late, while others have started
+                return self.ms_sync_game(liqi_data)
+            return None
         
         # finish syncing
         if liqi_method == LiqiMethod.finishSyncGame:
-            self.is_ms_syncing = False
+            with self._lock:
+                self.is_ms_syncing = False
             return None
                 
         # All players are ready
         elif liqi_method == LiqiMethod.fetchGamePlayerState:
-            if liqi_type == MsgType.RES:
-                # seems it's always all ready: 'data': {'stateList': ['READY', 'READY', 'READY', 'READY']}
-                return None
+            return None
         
         # Game Start
         elif liqi_method == LiqiMethod.authGame:
             if liqi_type == MsgType.REQ:
                 # request entering game. account id for seat index
-                self.account_id = liqi_data['accountId']
+                with self._lock:
+                    self.account_id = liqi_data['accountId']
                 return None
             elif liqi_type == MsgType.RES:
                 # response with game info (first entering game)
@@ -207,30 +225,30 @@ class GameState:
         
         # Actions
         elif liqi_method == LiqiMethod.ActionPrototype: # assert all ActionPrototype are notify type
-            # We assume here, when there is new action, last reaction has done/expired
-            self.last_reaction_pending = False
-            
-            # record operation and step no. for later use (automation).
-            # newround is step 1 for Game start (where MJStart is step 0), and step 0 for other rounds?
-            if 'step' in liqi_data:
-                self.last_op_step = liqi_data['step']
-            if 'data' in liqi_data:
-                if 'operation' in liqi_data['data']:
-                    self.last_operation = liqi_data['data']['operation']
-                    if liqi_data['data']['operation']['seat'] != self.seat:
-                        LOGGER.warning("operation seat %s != self.seat %s", liqi_data['data']['operation']['seat'], self.seat)
-                    if 'operationList' not in liqi_data['data']['operation']:
-                        LOGGER.warning("No operation List: %s", liqi_data['data']['operation'])
-            else:
-                LOGGER.warning("No data in liqi_data: %s", liqi_data)
-            
-            if liqi_data['name'] == LiqiAction.NewRound:
-                self.kyoku_state.first_round = True
+            with self._lock:
+                # We assume here, when there is new action, last reaction has done/expired
+                self.last_reaction_pending = False
+                
+                # record operation and step no. for later use (automation).
+                # newround is step 1 for Game start (where MJStart is step 0), and step 0 for other rounds?
+                if 'step' in liqi_data:
+                    self.last_op_step = liqi_data['step']
+                if 'data' in liqi_data:
+                    if 'operation' in liqi_data['data']:
+                        self.last_operation = liqi_data['data']['operation']
+                        if liqi_data['data']['operation']['seat'] != self.seat:
+                            LOGGER.warning("operation seat %s != self.seat %s", liqi_data['data']['operation']['seat'], self.seat)
+                        if 'operationList' not in liqi_data['data']['operation']:
+                            LOGGER.warning("No operation List: %s", liqi_data['data']['operation'])
+                else:
+                    LOGGER.warning("No data in liqi_data: %s", liqi_data)
+                
+                is_new_round = (liqi_data['name'] == LiqiAction.NewRound)
+                self.kyoku_state.first_round = is_new_round
+
+            if is_new_round:
                 return self.ms_new_round(liqi_data)
-            
-            else:   # other rounds                             
-                self.kyoku_state.first_round = False        # not first round       
-                return self.ms_action_prototype(liqi_data) 
+            return self.ms_action_prototype(liqi_data)
         
         # end_game
         elif liqi_method == LiqiMethod.NotifyGameEndResult:
@@ -238,7 +256,8 @@ class GameState:
         
         # Game terminate
         elif liqi_method == LiqiMethod.NotifyGameTerminate:
-            self.is_game_ended = True
+            with self._lock:
+                self.is_game_ended = True
             return None
         
         # message to ignore
@@ -256,7 +275,8 @@ class GameState:
         Every game start there is sync message (may contain no data).
         Accumulates historical actions and feeds them to the bot in batch.
         """
-        self.is_ms_syncing = True
+        with self._lock:
+            self.is_ms_syncing = True
         LOGGER.debug('Start syncing game')
         try:
             sync_msgs = LiqiProto().parse_syncGame(liqi_data)
@@ -267,118 +287,142 @@ class GameState:
                 if msg.get('method') == LiqiMethod.ActionPrototype and 'data' in msg.get('data', {}):
                     last_action_data = msg['data']['data']
             LOGGER.debug('Finished syncing game')
-            if self.mjai_pending_input_msgs:
+            with self._lock:
+                has_pending = bool(self.mjai_pending_input_msgs)
+            if has_pending:
                 return self._react_all(last_action_data, force_react=True)
             return None
         finally:
-            self.is_ms_syncing = False
+            with self._lock:
+                self.is_ms_syncing = False
     
     def ms_auth_game(self, liqi_data:dict) -> dict:
         """ Game start, initial info"""
-        try:
-            self.mode_id = liqi_data['gameConfig']['meta']['modeId']
-        except Exception:
-            LOGGER.warning("No modeId in liqi_data['gameConfig']['meta']['modeId']")
-            self.mode_id = -1
+        with self._lock:
+            try:
+                self.mode_id = liqi_data['gameConfig']['meta']['modeId']
+            except Exception:
+                LOGGER.warning("No modeId in liqi_data['gameConfig']['meta']['modeId']")
+                self.mode_id = -1
 
-        seatList:list = liqi_data['seatList']
-        if not seatList:
-            LOGGER.debug("No seatList in liqi_data, game has likely ended")
-            self.is_game_ended = True
-            return None
-        if len(seatList) == 4:
-            self.game_mode = GameMode.MJ4P            
-        elif len(seatList) == 3:
-            self.game_mode = GameMode.MJ3P
-        else:
-            raise RuntimeError(f"Unexpected seat len:{len(seatList)}")
-        LOGGER.info("Game Mode: %s", self.game_mode.name)
-        
-        self.seat = seatList.index(self.account_id)
-        self.mjai_bot.init_bot(self.seat, self.game_mode)
-        # Start_game has no effect for mjai bot, omit here
-        self.mjai_pending_input_msgs.append(
-            {
-                'type': MjaiType.START_GAME,
-                'id': self.seat
-            }
-        )        
+            seatList:list = liqi_data['seatList']
+            if not seatList:
+                LOGGER.debug("No seatList in liqi_data, game has likely ended")
+                self.is_game_ended = True
+                return None
+            if len(seatList) == 4:
+                self.game_mode = GameMode.MJ4P            
+            elif len(seatList) == 3:
+                self.game_mode = GameMode.MJ3P
+            else:
+                raise RuntimeError(f"Unexpected seat len:{len(seatList)}")
+            LOGGER.info("Game Mode: %s", self.game_mode.name)
+            
+            self.seat = seatList.index(self.account_id)
+            seat = self.seat
+            game_mode = self.game_mode
+
+        # Bot initialization (may load model or call network API) runs outside _lock
+        self.mjai_bot.init_bot(seat, game_mode)
+        with self._lock:
+            # Start_game has no effect for mjai bot, omit here
+            self.mjai_pending_input_msgs.append(
+                {
+                    'type': MjaiType.START_GAME,
+                    'id': self.seat
+                }
+            )        
         self._react_all()
         return None     # no reaction for start_game     
     
     def ms_new_round(self, liqi_data:dict) -> dict:
         """ Start kyoku """
-        self.kyoku_state = KyokuState()
-        self.mjai_pending_input_msgs = []
-        self.last_reaction = None
-        self.last_reaction_pending = False
+        with self._lock:
+            self.kyoku_state = KyokuState()
+            self.kyoku_state.first_round = True
+            self.mjai_pending_input_msgs = []
+            self.last_reaction = None
+            self.last_reaction_pending = False
 
-        liqi_data_data = liqi_data['data']
-        self.kyoku_state.bakaze = MJAI_WINDS[liqi_data_data['chang']]
-        dora_marker = mj_helper.cvt_ms2mjai(liqi_data_data['doras'][0])
-        self.kyoku_state.doras_ms = [dora_marker]
-        self.kyoku_state.add_visible(dora_marker)
-        self.kyoku_state.honba = liqi_data_data['ben']
-        oya = liqi_data_data['ju']           # oya is also the seat id of East
-        self.kyoku_state.kyoku = oya + 1
-        self.kyoku_state.jikaze  = MJAI_WINDS[(self.seat - oya)]
-        kyotaku = liqi_data_data['liqibang']
-        self.player_scores = liqi_data_data['scores']
-        if self.game_mode in [GameMode.MJ3P]:
-            self.player_scores = self.player_scores + [0]
-        tehais_mjai = [['?']*13]*4        
-        my_tehai_ms = liqi_data_data['tiles']
-        self.kyoku_state.my_tehai = [mj_helper.cvt_ms2mjai(tile) for tile in my_tehai_ms]
-        for tile in self.kyoku_state.my_tehai:
-            self.kyoku_state.add_visible(tile)
-        self.kyoku_state.my_tehai = mj_helper.sort_mjai_tiles(self.kyoku_state.my_tehai)
-        
-        # For starting hand, if player is East, majsoul gives 14 tiles + no tsumohai
-        # mjai accepts 13 tiles + following tsumohai event
-        # In Majsoul, last one of sorted tiles is the tsumohai
-        if len(self.kyoku_state.my_tehai) == 14:        # self is East
-            assert self.seat == oya
-            self.kyoku_state.my_tsumohai = self.kyoku_state.my_tehai[-1]
-            self.kyoku_state.my_tehai.pop()
-            tehais_mjai[self.seat] = self.kyoku_state.my_tehai     # take first 13 tiles
-
-            tsumo_msg = {
-                'type': MjaiType.TSUMO,
-                'actor': self.seat,
-                'pai': self.kyoku_state.my_tsumohai
-                }
+            liqi_data_data = liqi_data['data']
+            ltc = liqi_data_data.get('leftTileCount', liqi_data_data.get('left_tile_count'))
+            if ltc is not None:
+                self.kyoku_state.tiles_left = int(ltc)
+            else:
+                self.kyoku_state.tiles_left = 55 if self.game_mode == GameMode.MJ3P else 70
+            self.kyoku_state.bakaze = MJAI_WINDS[liqi_data_data['chang']]
+            dora_marker = mj_helper.cvt_ms2mjai(liqi_data_data['doras'][0])
+            self.kyoku_state.doras_ms = [dora_marker]
+            self.kyoku_state.add_visible(dora_marker)
+            self.kyoku_state.honba = liqi_data_data['ben']
+            oya = liqi_data_data['ju']           # oya is also the seat id of East
+            self.kyoku_state.kyoku = oya + 1
+            self.kyoku_state.jikaze  = MJAI_WINDS[(self.seat - oya)]
+            kyotaku = liqi_data_data['liqibang']
+            self.player_scores = liqi_data_data['scores']
+            if self.game_mode in [GameMode.MJ3P]:
+                self.player_scores = self.player_scores + [0]
+            tehais_mjai = [['?']*13]*4        
+            my_tehai_ms = liqi_data_data['tiles']
+            self.kyoku_state.my_tehai = [mj_helper.cvt_ms2mjai(tile) for tile in my_tehai_ms]
+            for tile in self.kyoku_state.my_tehai:
+                self.kyoku_state.add_visible(tile)
+            self.kyoku_state.my_tehai = mj_helper.sort_mjai_tiles(self.kyoku_state.my_tehai)
             
-        elif len(self.kyoku_state.my_tehai) == 13:      # self not East
-            tehais_mjai[self.seat] = self.kyoku_state.my_tehai
-            tsumo_msg = {
-                'type': MjaiType.TSUMO,
-                'actor': oya,
-                'pai': '?'
+            # For starting hand, if player is East, majsoul gives 14 tiles + no tsumohai
+            # mjai accepts 13 tiles + following tsumohai event
+            # In Majsoul, last one of sorted tiles is the tsumohai
+            if len(self.kyoku_state.my_tehai) == 14:        # self is East
+                assert self.seat == oya
+                self.kyoku_state.my_tsumohai = self.kyoku_state.my_tehai[-1]
+                self.kyoku_state.my_tehai.pop()
+                tehais_mjai[self.seat] = self.kyoku_state.my_tehai     # take first 13 tiles
+
+                tsumo_msg = {
+                    'type': MjaiType.TSUMO,
+                    'actor': self.seat,
+                    'pai': self.kyoku_state.my_tsumohai
+                    }
+                
+            elif len(self.kyoku_state.my_tehai) == 13:      # self not East
+                tehais_mjai[self.seat] = self.kyoku_state.my_tehai
+                tsumo_msg = {
+                    'type': MjaiType.TSUMO,
+                    'actor': oya,
+                    'pai': '?'
+                    }
+            else:
+                raise RuntimeError(f"Unexpected tehai tiles: {len(my_tehai_ms)=}")
+            
+            # append messages and react
+            start_kyoku_msg = {
+                'type': MjaiType.START_KYOKU,
+                'bakaze': self.kyoku_state.bakaze,
+                'dora_marker': dora_marker,
+                'honba': self.kyoku_state.honba,
+                'kyoku': self.kyoku_state.kyoku,
+                'kyotaku': kyotaku,
+                'oya': oya,
+                'scores': self.player_scores,
+                'tehais': tehais_mjai
                 }
-        else:
-            raise RuntimeError(f"Unexpected tehai tiles: {len(my_tehai_ms)=}")
-        
-        # append messages and react
-        start_kyoku_msg = {
-            'type': MjaiType.START_KYOKU,
-            'bakaze': self.kyoku_state.bakaze,
-            'dora_marker': dora_marker,
-            'honba': self.kyoku_state.honba,
-            'kyoku': self.kyoku_state.kyoku,
-            'kyotaku': kyotaku,
-            'oya': oya,
-            'scores': self.player_scores,
-            'tehais': tehais_mjai
-            }
-        self.mjai_pending_input_msgs.append(start_kyoku_msg)
-        if tsumo_msg:
-            self.mjai_pending_input_msgs.append(tsumo_msg)
-        
-        self.is_round_started = True
+            self.mjai_pending_input_msgs.append(start_kyoku_msg)
+            if tsumo_msg:
+                self.mjai_pending_input_msgs.append(tsumo_msg)
+            
+            self.is_round_started = True
         return self._react_all(liqi_data_data)
     
     def ms_action_prototype(self, liqi_data:dict) -> dict:
-        """ process actionPrototype msg, generate mjai msg and have mjai react to it"""        
+        """ process actionPrototype msg, generate mjai msg and have mjai react to it"""
+        with self._lock:
+            should_react, react_data = self._apply_action_prototype_locked(liqi_data)
+        if should_react:
+            return self._react_all(react_data)
+        return None
+
+    def _apply_action_prototype_locked(self, liqi_data:dict) -> tuple[bool, dict | None]:
+        """Apply ActionPrototype state mutations under self._lock. Returns (should_react, data)."""
         liqi_data_name = liqi_data['name']
         # when there is new action, accept reach, unless it is agari
         if not liqi_data_name == LiqiAction.Hule:
@@ -404,6 +448,11 @@ class GameState:
         
         # LiqiAction.DealTile -> MJAI_TYPE.TSUMO
         if liqi_data_name == LiqiAction.DealTile:
+            ltc = liqi_data_data.get('leftTileCount', liqi_data_data.get('left_tile_count'))
+            if ltc is not None:
+                self.kyoku_state.tiles_left = int(ltc)
+            elif self.kyoku_state.tiles_left is not None:
+                self.kyoku_state.tiles_left = max(0, self.kyoku_state.tiles_left - 1)
             # If a DealTile arrived while we had a pending call decision (chi/pon/kan/ron), player passed
             if not self.is_ms_syncing:
                 self.coach.evaluate_player_action(MjaiType.NONE)
@@ -421,7 +470,7 @@ class GameState:
                     'pai': tile_mjai
                 }
             )
-            return self._react_all(liqi_data_data)
+            return (True, liqi_data_data)
         
         # LiqiAction.DiscardTile -> MJAI_TYPE.DAHAI
         elif liqi_data_name == LiqiAction.DiscardTile:
@@ -443,6 +492,10 @@ class GameState:
             # Update genbutsu (safe tiles): own river + any tile discarded after a player's riichi
             norm_tile = normalize_tile(tile_mjai)
             self.kyoku_state.player_safe_tiles[actor].add(norm_tile)
+            if actor == self.seat:
+                self.kyoku_state.recent_other_discards.clear()
+            else:
+                self.kyoku_state.recent_other_discards.add(norm_tile)
             for s in range(4):
                 if self.kyoku_state.player_reach[s]:
                     self.kyoku_state.player_safe_tiles[s].add(norm_tile)
@@ -473,7 +526,7 @@ class GameState:
                 }
             )
                 
-            return self._react_all(liqi_data_data)        
+            return (True, liqi_data_data)        
         
         # LiqiAction.ChiPengGang -> MJAI CHI/PON/DAIMINKAN
         elif liqi_data_name == LiqiAction.ChiPengGang:
@@ -488,6 +541,7 @@ class GameState:
                 else:
                     consumed_mjai.append(mj_helper.cvt_ms2mjai(liqi_data_data['tiles'][idx]))
             if actor == self.seat:  # update my hand info
+                self.kyoku_state.recent_other_discards.clear()
                 if not self.is_ms_syncing:
                     cpg_type_map = {
                         ChiPengGang.Chi: MjaiType.CHI,
@@ -541,7 +595,7 @@ class GameState:
                     )
                 case _:
                     raise ValueError(f"Unknown ChiPengGang type {liqi_data_data['type']}")
-            return self._react_all(liqi_data_data)
+            return (True, liqi_data_data)
                     
         # LiqiAction.AnGangAddGang -> MJAI ANKAN / KAKAN
         elif liqi_data_name == LiqiAction.AnGangAddGang:
@@ -554,6 +608,7 @@ class GameState:
                         consumed_mjai[0] += 'r'
                     
                     if actor == self.seat:      # update hand info. ankan is after tsumo, so there is tsumohai
+                        self.kyoku_state.recent_other_discards.clear()
                         if not self.is_ms_syncing:
                             self.coach.evaluate_player_action(MjaiType.ANKAN, tile_mjai)
                         self.kyoku_state.my_tehai.append(self.kyoku_state.my_tsumohai)
@@ -579,6 +634,7 @@ class GameState:
                         consumed_mjai[0] = consumed_mjai[0] + "r"
                     
                     if actor == self.seat:      # update hand info. kakan is after tsumo, so there is tsumohai
+                        self.kyoku_state.recent_other_discards.clear()
                         if not self.is_ms_syncing:
                             self.coach.evaluate_player_action(MjaiType.KAKAN, tile_mjai)
                         self.kyoku_state.my_tehai.append(self.kyoku_state.my_tsumohai)
@@ -596,7 +652,7 @@ class GameState:
                             'consumed': consumed_mjai
                         }
                     )
-            return self._react_all(liqi_data_data)
+            return (True, liqi_data_data)
         
         # (3p Mahjong only) LiqiAction.BaBei -> MJAI NUKIDORA
         elif liqi_data_name == LiqiAction.BaBei:
@@ -618,56 +674,73 @@ class GameState:
                     'pai': 'N'
                 }
             )
-            return self._react_all(liqi_data_data)
+            return (True, liqi_data_data)
         
         # LiqiAction.Hule -> MJAI END_KYOKU
         elif liqi_data_name == LiqiAction.Hule:
-            return self.ms_end_kyoku()
+            self.ms_end_kyoku()
+            return (False, None)
 
         # LiqiAction.NoTile -> MJAI END_KYOKU
         elif liqi_data_name == LiqiAction.NoTile:
-            return self.ms_end_kyoku()
+            self.ms_end_kyoku()
+            return (False, None)
 
         # LiqiAction.LiuJu -> MJAI END_KYOKU
         elif liqi_data_name == LiqiAction.LiuJu:
-            return self.ms_end_kyoku()
+            self.ms_end_kyoku()
+            return (False, None)
 
         # LiqiAction.MJStart: once at new game start 
         elif liqi_data_name == LiqiAction.MJStart:
             # no effect. {'name': 'ActionMJStart', 'step': 0, 'data': {}}
-            return None
+            return (False, None)
         
         else:
             LOGGER.warning('Unknown liqi_data name %s', liqi_data_name)
-            return None
+            return (False, None)
         
     def ms_end_kyoku(self) -> dict | None:
         """ End kyoku and get None as reaction"""
-        for m in self.mjai_pending_input_msgs:
-            self.coach.record_mjai_event(m)
-        self.coach.record_mjai_event({'type': MjaiType.END_KYOKU})
-        self.coach.clear_pending_decision()
-        self.mjai_pending_input_msgs = []
-        self.last_reaction = None
-        self.last_reaction_pending = False
+        with self._lock:
+            for m in self.mjai_pending_input_msgs:
+                self.coach.record_mjai_event(m)
+            self.coach.record_mjai_event({'type': MjaiType.END_KYOKU})
+            self.coach.clear_pending_decision()
+            self.mjai_pending_input_msgs = []
+            self.last_reaction = None
+            self.last_reaction_pending = False
         return None     # no reaction for end_kyoku
     
         
     def ms_game_end_results(self, liqi_data:dict) -> dict:
         """ End game in normal way (getting results)"""
-        if 'result' in liqi_data:
-            # process end result
-            pass
-        
-        self.coach.record_mjai_event({'type': MjaiType.END_GAME})
-        self.coach.clear_pending_decision()
-        self.last_reaction = None
-        self.last_reaction_pending = False
-        try:
-            self.coach.save_replay_and_review(self.game_mode, self.seat)
-        except Exception as e:  # pylint: disable=broad-exception-caught
-            LOGGER.warning("Failed to save replay/review: %s", e)
-        self.is_game_ended = True
+        with self._lock:
+            players = (liqi_data.get('result') or {}).get('players') or []
+            if players:
+                self.last_game_player_count = len(players)
+                for idx, p in enumerate(players, 1):
+                    if p.get('seat', 0) == self.seat:
+                        self.last_game_rank = idx
+                        break
+                LOGGER.info(
+                    "Game finished: seat=%s rank=%s/%s",
+                    self.seat, self.last_game_rank, self.last_game_player_count,
+                )
+            
+            self.coach.record_mjai_event({'type': MjaiType.END_GAME})
+            self.coach.clear_pending_decision()
+            self.last_reaction = None
+            self.last_reaction_pending = False
+            self.is_game_ended = True
+            should_save = self.enable_coach_replay
+            game_mode = self.game_mode
+            seat = self.seat
+        if should_save:
+            try:
+                self.coach.save_replay_and_review(game_mode, seat)
+            except Exception as e:  # pylint: disable=broad-exception-caught
+                LOGGER.warning("Failed to save replay/review: %s", e)
         return None     # no reaction for end_game
     
     def ms_template(self, liqi_data:dict) -> dict:
@@ -682,41 +755,41 @@ class GameState:
         returns:
             dict: the last reaction(output) from bot, or None
         """
-        if self.is_ms_syncing and not force_react:
-            return None
-        if not self.mjai_pending_input_msgs:
-            return None
-        if data: 
-            if 'operation' not in data or 'operationList' not in data['operation'] or len(data['operation']['operationList']) == 0:
-                if not force_react:
-                    return None
-                # During sync, still feed accumulated history to bot with can_act=False
-                for msg in self.mjai_pending_input_msgs:
-                    msg['can_act'] = False
-        try:
+        with self._lock:
+            if self.is_ms_syncing and not force_react:
+                return None
+            if not self.mjai_pending_input_msgs:
+                return None
+            if data: 
+                if 'operation' not in data or 'operationList' not in data['operation'] or len(data['operation']['operationList']) == 0:
+                    if not force_react:
+                        return None
+                    # During sync, still feed accumulated history to bot with can_act=False
+                    for msg in self.mjai_pending_input_msgs:
+                        msg['can_act'] = False
             for m in self.mjai_pending_input_msgs:
                 self.coach.record_mjai_event(m)
-            if len(self.mjai_pending_input_msgs) == 1:
-                LOGGER.info("Bot in: %s", self.mjai_pending_input_msgs[0])
-                output_reaction = self.mjai_bot.react(self.mjai_pending_input_msgs[0])
+            pending_msgs = self.mjai_pending_input_msgs
+            self.mjai_pending_input_msgs = []  # clear input queue
+            is_3p = (self.game_mode == GameMode.MJ3P)
+
+        # Run AI inference / network I/O outside self._lock so GUI polling never freezes
+        try:
+            if len(pending_msgs) == 1:
+                LOGGER.info("Bot in: %s", pending_msgs[0])
+                output_reaction = self.mjai_bot.react(pending_msgs[0])
             else:
-                LOGGER.info("Bot in (batch):\n%s", '\n'.join(str(m) for m in self.mjai_pending_input_msgs))
-                output_reaction = self.mjai_bot.react_batch(self.mjai_pending_input_msgs)
+                LOGGER.info("Bot in (batch):\n%s", '\n'.join(str(m) for m in pending_msgs))
+                output_reaction = self.mjai_bot.react_batch(pending_msgs)
         except Exception as e:
             LOGGER.error("Bot react error: %s", e, exc_info=True)
             output_reaction = None
-        self.mjai_pending_input_msgs = [] # clear intput queue
         
         if output_reaction is None:
             return None
-        else:
-            LOGGER.info("Bot out: %s", output_reaction)
-            if self.game_mode == GameMode.MJ3P:
-                is_3p = True
-            else:
-                is_3p = False
-                
-            reaction_convert_meta(output_reaction,is_3p)
+        LOGGER.info("Bot out: %s", output_reaction)
+        reaction_convert_meta(output_reaction, is_3p)
+        with self._lock:
             if not self.is_ms_syncing:
                 self.coach.set_pending_decision(output_reaction, self.get_game_info())
-            return output_reaction
+        return output_reaction
