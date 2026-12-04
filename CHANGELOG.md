@@ -4,6 +4,18 @@
 
 ---
 
+## v0.8.1 更新说明
+
+* **AI 教练评分体系升级为价值偏差 $\Delta Q$**（`game/coach.py`）：
+  * 优先直接读取模型原始 `q_values` 计算每手价值偏差 $\Delta Q = Q^* - Q_{\text{player}}$（无原始 Q 值时自动回退至 $\ln(p^* / p)$），并生成 **0～100 分 AI 评分**与**均偏 $\Delta Q$**；
+  * 将失误分级细化为 **`[恶手]`**（$\Delta Q \ge 1.8$ 且 $p \le 15\%$）、**`[微瑕]`**（$\Delta Q \ge 0.8$）与 **`[分歧]`**，复盘摘要按 $\Delta Q$ 从大到小排序，避免小落差高熵分歧排在真正大恶手前面；
+  * 状态栏与 HUD 同步展示 `AI评分 | 一致率 | 恶手数` 及最近恶手的 `ΔQ`。
+* **消除 Windows 下 Chrome `--no-sandbox` 提示条**（`game/browser.py`）：Windows 桌面端启动 Chromium 不再传递 `--no-sandbox`（仅保留在 Linux root 容器下启用），彻底消除顶部黄色安全警告横幅并恢复完整浏览器沙盒保护。
+* **本地调试日志全面脱敏**（`bot_manager.py`、`mitm.py`）：新增 `redact_sensitive_data()`，自动屏蔽 `oauth2Check` / `oauth2Login` / `authGame` 请求包与 Aliyun 上报日志中的 `accessToken`、`token`、`randomKey`、`device_id` 等敏感字段，防止分享本地 `.log` 文件时泄露凭据。
+* **单元测试扩展**：`tests/test_core.py` 新增 $\Delta Q$ 评分/分级排序与日志脱敏测试，全量 **43 项**单元测试通过。
+
+---
+
 ## v0.8.0 更新说明
 
 ### 1. 性能、稳定性与并发修复

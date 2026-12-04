@@ -24,6 +24,24 @@ from common.utils import FPSCounter
 from bot import Bot, get_bot
 
 
+_SENSITIVE_LOG_KEYS = frozenset({
+    'accesstoken', 'access_token', 'token', 'secret', 'password',
+    'randomkey', 'random_key', 'device_id', 'deviceid', 'session_id',
+})
+
+
+def redact_sensitive_data(obj):
+    """Return a shallow-copied structure with sensitive auth/device fields masked for safe logging."""
+    if isinstance(obj, dict):
+        return {
+            k: ('***' if str(k).lower() in _SENSITIVE_LOG_KEYS else redact_sensitive_data(v))
+            for k, v in obj.items()
+        }
+    if isinstance(obj, list):
+        return [redact_sensitive_data(v) for v in obj]
+    return obj
+
+
 METHODS_TO_IGNORE = [
     liqi.LiqiMethod.checkNetworkDelay,
     liqi.LiqiMethod.heartbeat,
@@ -415,7 +433,7 @@ class BotManager:
             elif (liqi_type, liqi_method) == (liqi.MsgType.REQ, liqi.LiqiMethod.authGame):
                 # Game Start request msg: found game flow, initialize game state
                 if self.game_flow_id is None:
-                    LOGGER.info("authGame msg: %s", liqimsg)
+                    LOGGER.info("authGame msg: %s", redact_sensitive_data(liqimsg))
                     LOGGER.info("Game Started. Game Flow ID=%s", msg.flow_id)
                     self.game_flow_id = msg.flow_id
                     self.game_state = GameState(
@@ -446,7 +464,7 @@ class BotManager:
                     liqi_id, liqi_type, liqi_method, len(str(liqimsg)))
 
             else:
-                LOGGER.debug('Other msg (ignored): %s', liqimsg)
+                LOGGER.debug('Other msg (ignored): %s', redact_sensitive_data(liqimsg))
                 
     def _process_idle_automation(self, liqimsg:dict):
         """ do some idle action based on liqi msg"""

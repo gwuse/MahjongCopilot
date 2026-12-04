@@ -86,11 +86,10 @@ class WSDataInterceptor:
             try:
                 content = json.loads(qs["content"][0])
                 if content["type"] == "re_err":
-                    LOGGER.warning("Majsoul Aliyun Error (killed): %s", str(qs))
+                    LOGGER.warning("Majsoul Aliyun Error (killed): type=%s", content.get("type"))
                     flow.kill()
                 else:
-                    # LOGGER.debug("Majsoul Aliyun Log detected, len = %d", len(str(qs)))
-                    LOGGER.debug("Majsoul Aliyun Log: %s", qs)
+                    LOGGER.debug("Majsoul Aliyun Log: type=%s", content.get("type"))
             except (KeyError, IndexError, ValueError, TypeError):
                 return
     

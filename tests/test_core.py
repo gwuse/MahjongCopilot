@@ -191,6 +191,7 @@ from bot_manager import (  # noqa: E402
     build_annotated_guide,
     format_persistent_tenpai_status,
     format_wall_status,
+    redact_sensitive_data,
 )
 from game.coach import GameCoach  # noqa: E402
 from game.game_state import GameState  # noqa: E402
@@ -785,8 +786,12 @@ class TestGameCoachAndIndicators(unittest.TestCase):
         self.assertEqual(len(recent), 5)
         self.assertIn('[E6-0]', recent[-1])
         self.assertNotIn('[E1-0]', recent[0])
+        self.assertIn('ΔQ=', recent[-1])
         status_text = coach.get_status_line(5)
         self.assertEqual(status_text.count('⚠'), 5)
+        self.assertIn('AI评分:', status_text)
+        self.assertIn('一致:', status_text)
+        self.assertIn('恶手:', status_text)
 
         with tempfile.TemporaryDirectory() as tmpdir:
             paths = coach.save_replay_and_review(GameMode.MJ4P, seat=0, output_dir=tmpdir)
@@ -796,8 +801,69 @@ class TestGameCoachAndIndicators(unittest.TestCase):
             self.assertTrue(os.path.isfile(review_path))
             with open(review_path, 'r', encoding='utf-8') as f:
                 content = f.read()
+            self.assertIn('AI评分:', content)
+            self.assertIn('均偏ΔQ:', content)
             self.assertIn('AI一致率: 14.3%', content)
             self.assertIn('[恶手]', content)
+
+    def test_coach_q_loss_rating_and_mistake_ranking(self):
+        coach = GameCoach()
+        gi = mj_helper.GameInfo(bakaze='E', kyoku=1, honba=0, my_tehai=['1m', '2m', '3m'], my_tsumohai='9s')
+
+        # 1) Mild 50% vs 45% divergence: small ΔQ, high single-move score, tagged [分歧]
+        coach.set_pending_decision(
+            {'type': mj_helper.MjaiType.DAHAI, 'pai': '9s', 'meta_options': [('9s', 0.50), ('1m', 0.45), ('2m', 0.05)]},
+            gi,
+        )
+        rec_mild = coach.evaluate_player_action(mj_helper.MjaiType.DAHAI, '1m')
+        self.assertFalse(rec_mild.is_blunder)
+        self.assertLess(rec_mild.q_loss, 0.2)
+        self.assertGreater(rec_mild.score, 0.94)
+
+        # 2) Inaccuracy: 75% vs 24% -> larger Δp (51%), but moderate ΔQ (~1.14), NOT blunder
+        coach.set_pending_decision(
+            {'type': mj_helper.MjaiType.DAHAI, 'pai': '9s', 'meta_options': [('9s', 0.75), ('2m', 0.24), ('1m', 0.01)]},
+            gi,
+        )
+        rec_inacc = coach.evaluate_player_action(mj_helper.MjaiType.DAHAI, '2m')
+        self.assertFalse(rec_inacc.is_blunder)
+        self.assertGreaterEqual(rec_inacc.q_loss, coach.INACCURACY_Q_LOSS_THRESHOLD)
+
+        # 3) Blunder: 50% vs 1% -> smaller Δp (49%), but huge ΔQ (~3.91), MUST rank #1 above 75%->24%
+        coach.set_pending_decision(
+            {'type': mj_helper.MjaiType.DAHAI, 'pai': '9s', 'meta_options': [('9s', 0.50), ('2m', 0.49), ('1m', 0.01)]},
+            gi,
+        )
+        rec_blunder = coach.evaluate_player_action(mj_helper.MjaiType.DAHAI, '1m')
+        self.assertTrue(rec_blunder.is_blunder)
+        self.assertGreater(rec_blunder.q_loss, rec_inacc.q_loss)
+
+        # 4) Exact raw q_values lookup from meta
+        # mask_bits: bit 0 ('1m') and bit 1 ('2m') => 0b11 = 3
+        coach.set_pending_decision(
+            {
+                'type': mj_helper.MjaiType.DAHAI,
+                'pai': '1m',
+                'meta': {'q_values': [1.2, -0.8], 'mask_bits': 3},
+                'meta_options': [('1m', 0.88), ('2m', 0.12)],
+            },
+            gi,
+        )
+        rec_raw_q = coach.evaluate_player_action(mj_helper.MjaiType.DAHAI, '2m')
+        self.assertAlmostEqual(rec_raw_q.q_loss, 2.0, places=5)
+        self.assertTrue(rec_raw_q.is_blunder)
+
+        summary = coach.build_review_summary(top_n=5)
+        idx_blunder_1pct = summary.find('实际: 切🀇1m(1%)')
+        idx_inacc_24pct = summary.find('实际: 切🀈2m(24%)')
+        self.assertGreater(idx_blunder_1pct, 0)
+        self.assertGreater(idx_inacc_24pct, idx_blunder_1pct)
+        self.assertIn('[微瑕]', summary)
+        self.assertIn('[分歧]', summary)
+        self.assertIn('[恶手]', summary)
+
+        status_line = coach.get_status_line().splitlines()[0]
+        self.assertRegex(status_line, r'^AI评分: \d+\.\d \| 一致: \d+\.\d%\(\d+/\d+\) \| 恶手: \d+$')
 
     def test_hand_indicators_and_efficiency_hint(self):
         gi = mj_helper.GameInfo(
@@ -1208,6 +1274,26 @@ class TestGameCoachAndIndicators(unittest.TestCase):
         for _ in range(50):
             d_pass = auto.get_delay(pass_action, mj_helper.GameInfo(self_seat=0))
             self.assertLessEqual(d_pass, 2.01)
+
+    def test_redact_sensitive_data(self):
+        raw = {
+            'id': 5,
+            'method': '.lq.Lobby.oauth2Login',
+            'data': {
+                'accessToken': 'secret-uuid-token',
+                'randomKey': 'rand-key-123',
+                'device': {'device_id': 'dev-abc', 'os': 'windows'},
+                'accountId': 12345,
+            },
+        }
+        redacted = redact_sensitive_data(raw)
+        self.assertEqual(redacted['data']['accessToken'], '***')
+        self.assertEqual(redacted['data']['randomKey'], '***')
+        self.assertEqual(redacted['data']['device']['device_id'], '***')
+        self.assertEqual(redacted['data']['device']['os'], 'windows')
+        self.assertEqual(redacted['data']['accountId'], 12345)
+        # Original dict must not be mutated
+        self.assertEqual(raw['data']['accessToken'], 'secret-uuid-token')
 
 
 if __name__ == '__main__':

@@ -109,42 +109,27 @@ class GameBrowser:
                     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "0"
             except Exception:  # pylint: disable=broad-exception-caught
                 pass
+        launch_args = ["--noerrdialogs"]
+        # Only Linux root containers require --no-sandbox; on Windows it triggers an unsupported-flag infobar
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            launch_args.append("--no-sandbox")
+        if enable_chrome_ext:
+            launch_args.extend([disable_extensions_except_args, load_extension_args])
+
         with sync_playwright() as playwright:
-            if enable_chrome_ext:
-                try:
-                    # Initilize browser
-                    chromium = playwright.chromium
-                    self.context = chromium.launch_persistent_context(
-                        user_data_dir=utils.sub_folder(Folder.BROWSER_DATA),
-                        headless=False,
-                        viewport={'width': self.width, 'height': self.height},
-                        proxy=proxy_object,
-                        ignore_default_args=["--enable-automation"],
-                        args=[
-                            "--noerrdialogs",
-                            "--no-sandbox",
-                            disable_extensions_except_args,
-                            load_extension_args
-                        ]
-                    )
-                except Exception as e:
-                    LOGGER.error('Error launching the browser: %s', e, exc_info=True)
-                    return
-            else:
-                try:
-                    # Initilize browser
-                    chromium = playwright.chromium
-                    self.context = chromium.launch_persistent_context(
-                        user_data_dir=utils.sub_folder(Folder.BROWSER_DATA),
-                        headless=False,
-                        viewport={'width': self.width, 'height': self.height},
-                        proxy=proxy_object,
-                        ignore_default_args=["--enable-automation"],
-                        args=["--noerrdialogs", "--no-sandbox"]
-                    )
-                except Exception as e:
-                    LOGGER.error('Error launching the browser: %s', e, exc_info=True)
-                    return
+            try:
+                chromium = playwright.chromium
+                self.context = chromium.launch_persistent_context(
+                    user_data_dir=utils.sub_folder(Folder.BROWSER_DATA),
+                    headless=False,
+                    viewport={'width': self.width, 'height': self.height},
+                    proxy=proxy_object,
+                    ignore_default_args=["--enable-automation"],
+                    args=launch_args,
+                )
+            except Exception as e:
+                LOGGER.error('Error launching the browser: %s', e, exc_info=True)
+                return
 
             try:
                 # Reuse persistent context's initial page to avoid leaving a stray blank tab

@@ -5,10 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import math
 import pathlib
 
 from common.log_helper import LOGGER
-from common.mj_helper import GameInfo, MjaiType, MJAI_TILE_2_UNICODE
+from common.mj_helper import (
+    GameInfo, MjaiType, MJAI_TILE_2_UNICODE,
+    MJAI_MASK_LIST, MJAI_MASK_LIST_3P, mask_bits_to_bool_list,
+)
 from common.utils import Folder, GameMode, sub_folder
 
 
@@ -25,6 +29,8 @@ class DecisionRecord:
     prob_drop: float
     agreed: bool
     is_blunder: bool
+    q_loss: float = 0.0
+    score: float = 1.0
 
 
 def _format_action(action_type: str, pai: str | None = None) -> str:
@@ -67,11 +73,55 @@ def _lookup_option_prob(meta_options: list[tuple[str, float]], action_type: str,
     return 0.0
 
 
-class GameCoach:
-    """Tracks MJAI events, AI agreement rate, blunder alerts, and post-game review."""
+def _lookup_option_q(
+    meta: dict | None,
+    action_type: str,
+    pai: str | None,
+    is_3p: bool = False,
+) -> float | None:
+    """Look up raw Q-value of an action directly from reaction['meta'] if available."""
+    if not meta or 'q_values' not in meta or 'mask_bits' not in meta:
+        return None
+    q_values = meta.get('q_values') or []
+    mask_list = MJAI_MASK_LIST_3P if is_3p else MJAI_MASK_LIST
+    mask = mask_bits_to_bool_list(meta['mask_bits'])
+    q_map: dict[str, float] = {}
+    q_idx = 0
+    for i, code in enumerate(mask_list):
+        if i < len(mask) and mask[i]:
+            if q_idx < len(q_values):
+                q_map[code] = float(q_values[q_idx])
+            q_idx += 1
 
-    BLUNDER_DROP_THRESHOLD = 0.25
+    if action_type == MjaiType.DAHAI and pai:
+        return q_map.get(pai)
+    if action_type == MjaiType.REACH:
+        return q_map.get('reach')
+    if action_type == MjaiType.PON:
+        return q_map.get('pon')
+    if action_type == MjaiType.CHI:
+        vals = [q_map[k] for k in ('chi_low', 'chi_mid', 'chi_high') if k in q_map]
+        return max(vals) if vals else None
+    if action_type in (MjaiType.ANKAN, MjaiType.KAKAN, MjaiType.DAIMINKAN):
+        return q_map.get('kan_select')
+    if action_type == MjaiType.NUKIDORA:
+        return q_map.get('nukidora')
+    if action_type == MjaiType.HORA:
+        return q_map.get('hora')
+    if action_type == MjaiType.RYUKYOKU:
+        return q_map.get('ryukyoku')
+    if action_type == MjaiType.NONE:
+        return q_map.get('none')
+    return None
+
+
+class GameCoach:
+    """Tracks MJAI events, AI rating, Q-loss deviation, blunder alerts, and post-game review."""
+
+    BLUNDER_Q_LOSS_THRESHOLD = 1.8      # ~ p_player <= p_ai / 6
+    INACCURACY_Q_LOSS_THRESHOLD = 0.8   # ~ p_player <= p_ai / 2.2
     BLUNDER_PLAYER_PROB_MAX = 0.15
+    PROB_EPS = 1e-4
 
     def __init__(self) -> None:
         self.mjai_events: list[dict] = []
@@ -132,6 +182,10 @@ class GameCoach:
             ai_prob = float(meta_options[0][1])
 
         has_meta_for_blunder = bool(meta_options)
+        is_3p = bool(getattr(gi, 'is_3p', False))
+        active_meta = reaction.get('meta') if isinstance(reaction.get('meta'), dict) else None
+        eval_ai_type, eval_ai_pai = ai_type, ai_pai
+        eval_player_type, eval_player_pai = actual_type, actual_pai
 
         # Determine exact agreement
         if ai_type == MjaiType.DAHAI:
@@ -147,6 +201,9 @@ class GameCoach:
                     player_prob = ai_prob
                 else:
                     reach_meta = (reach_dahai.get('meta_options') or []) if reach_dahai else []
+                    active_meta = reach_dahai.get('meta') if (reach_dahai and isinstance(reach_dahai.get('meta'), dict)) else None
+                    eval_ai_type, eval_ai_pai = MjaiType.DAHAI, ai_reach_pai
+                    eval_player_type, eval_player_pai = MjaiType.DAHAI, actual_pai
                     if reach_meta:
                         ai_prob = _lookup_option_prob(reach_meta, MjaiType.DAHAI, ai_reach_pai)
                         if ai_prob == 0.0:
@@ -164,10 +221,29 @@ class GameCoach:
             player_prob = ai_prob if agreed else _lookup_option_prob(meta_options, actual_type, actual_pai)
 
         prob_drop = max(0.0, ai_prob - player_prob) if has_meta_for_blunder else 0.0
+
+        # Calculate value deviation ΔQ = Q* - Q_player (prefer exact raw Q-values; fall back to ln(p*/p))
+        if agreed:
+            q_loss = 0.0
+            score = 1.0
+        elif has_meta_for_blunder:
+            ai_q = _lookup_option_q(active_meta, eval_ai_type, eval_ai_pai, is_3p=is_3p)
+            pl_q = _lookup_option_q(active_meta, eval_player_type, eval_player_pai, is_3p=is_3p)
+            if ai_q is not None and pl_q is not None:
+                q_loss = max(0.0, ai_q - pl_q)
+            else:
+                p_best = max(ai_prob, self.PROB_EPS)
+                p_pl = max(player_prob, self.PROB_EPS)
+                q_loss = max(0.0, math.log(p_best / p_pl))
+            score = math.exp(-0.5 * q_loss)
+        else:
+            q_loss = 0.0
+            score = 0.0
+
         is_blunder = (
             not agreed
             and has_meta_for_blunder
-            and prob_drop >= self.BLUNDER_DROP_THRESHOLD
+            and q_loss >= self.BLUNDER_Q_LOSS_THRESHOLD
             and player_prob <= self.BLUNDER_PLAYER_PROB_MAX
         )
 
@@ -186,12 +262,14 @@ class GameCoach:
             prob_drop=prob_drop,
             agreed=agreed,
             is_blunder=is_blunder,
+            q_loss=q_loss,
+            score=score,
         )
         self.decisions.append(record)
 
         if is_blunder:
             self.last_blunder_alert = (
-                f"[{round_label}] {player_str}({player_prob*100:.0f}%)→{ai_str}({ai_prob*100:.0f}%)"
+                f"[{round_label}] {player_str}({player_prob*100:.0f}%)→{ai_str}({ai_prob*100:.0f}%) ΔQ={q_loss:.2f}"
             )
             self._turns_since_blunder = 0
             LOGGER.info("[Coach] 恶手: %s", self.last_blunder_alert)
@@ -205,7 +283,7 @@ class GameCoach:
         blunders = [d for d in self.decisions if d.is_blunder]
         recent = blunders[-max_count:]
         return [
-            f"⚠ [{d.round_label}] {d.player_action}({d.player_prob*100:.0f}%)→{d.ai_action}({d.ai_prob*100:.0f}%)"
+            f"⚠ [{d.round_label}] {d.player_action}({d.player_prob*100:.0f}%)→{d.ai_action}({d.ai_prob*100:.0f}%) ΔQ={d.q_loss:.2f}"
             for d in recent
         ]
 
@@ -227,41 +305,66 @@ class GameCoach:
             return None
         return self.agreed_decisions / self.total_decisions
 
+    @property
+    def ai_rating(self) -> float | None:
+        """0-100 Mortal-style quality rating based on mean sqrt(p_player / p_best)."""
+        if not self.decisions:
+            return None
+        return (sum(d.score for d in self.decisions) / self.total_decisions) * 100.0
+
+    @property
+    def avg_q_loss(self) -> float | None:
+        """Mean Q-value loss (ΔQ) across evaluated decisions."""
+        if not self.decisions:
+            return None
+        return sum(d.q_loss for d in self.decisions) / self.total_decisions
+
     def get_status_line(self, max_blunders: int = 5) -> str:
-        """Multi-line summary for HUD / GUI: agreement rate + up to 5 recent blunders."""
+        """Multi-line summary for HUD / GUI: AI rating, agreement rate, and up to 5 recent blunders."""
         if not self.decisions:
             return ""
+        rating = self.ai_rating
         rate = self.agreement_rate * 100
-        lines = [f"AI一致率: {rate:.1f}% ({self.agreed_decisions}/{self.total_decisions}) | 恶手:{self.blunder_count}"]
+        lines = [
+            f"AI评分: {rating:.1f} | 一致: {rate:.1f}%({self.agreed_decisions}/{self.total_decisions}) | 恶手: {self.blunder_count}"
+        ]
         recent = self.get_recent_blunders(max_blunders)
         if recent:
             lines.extend(recent)
         return "\n".join(lines)
 
     def build_review_summary(self, top_n: int = 5) -> str:
-        """Build human-readable post-game review summary."""
+        """Build human-readable post-game review summary sorted by Q-loss (ΔQ)."""
         lines = ["=== 对局 AI 复盘摘要 ==="]
         if not self.decisions:
             lines.append("本局无有效决策记录。")
             return "\n".join(lines)
 
+        rating = self.ai_rating
+        avg_q = self.avg_q_loss
         rate = self.agreement_rate * 100
         lines.append(
-            f"总决策: {self.total_decisions} | AI一致率: {rate:.1f}% ({self.agreed_decisions}/{self.total_decisions}) | 恶手数: {self.blunder_count}"
+            f"总决策: {self.total_decisions} | AI评分: {rating:.1f} | 均偏ΔQ: {avg_q:.2f} | "
+            f"AI一致率: {rate:.1f}% ({self.agreed_decisions}/{self.total_decisions}) | 恶手数: {self.blunder_count}"
         )
 
-        mistakes = [d for d in self.decisions if not d.agreed and d.prob_drop > 0]
-        mistakes.sort(key=lambda d: d.prob_drop, reverse=True)
+        mistakes = [d for d in self.decisions if not d.agreed and (d.q_loss > 0 or d.prob_drop > 0)]
+        mistakes.sort(key=lambda d: (d.q_loss, d.prob_drop), reverse=True)
         if mistakes:
-            lines.append(f"\n最大 {min(top_n, len(mistakes))} 个分歧/失误:")
+            lines.append(f"\n最大 {min(top_n, len(mistakes))} 个分歧/失误 (按ΔQ排序):")
             for idx, m in enumerate(mistakes[:top_n], 1):
                 hand_str = ''.join(MJAI_TILE_2_UNICODE.get(t, t) for t in m.hand)
                 if m.tsumohai:
                     hand_str += f"+{MJAI_TILE_2_UNICODE.get(m.tsumohai, m.tsumohai)}"
-                tag = "[恶手]" if m.is_blunder else "[分歧]"
+                if m.is_blunder:
+                    tag = "[恶手]"
+                elif m.q_loss >= self.INACCURACY_Q_LOSS_THRESHOLD:
+                    tag = "[微瑕]"
+                else:
+                    tag = "[分歧]"
                 lines.append(
                     f"{idx}. {tag} [{m.round_label}] 实际: {m.player_action}({m.player_prob*100:.0f}%) "
-                    f"vs AI: {m.ai_action}({m.ai_prob*100:.0f}%) | 落差 -{m.prob_drop*100:.0f}% | 手牌: {hand_str}"
+                    f"vs AI: {m.ai_action}({m.ai_prob*100:.0f}%) | ΔQ={m.q_loss:.2f} | 手牌: {hand_str}"
                 )
         else:
             lines.append("完美对局！所有决策均与 AI 一致。")
