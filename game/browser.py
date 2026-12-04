@@ -109,10 +109,15 @@ class GameBrowser:
                     os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "0"
             except Exception:  # pylint: disable=broad-exception-caught
                 pass
+        is_linux_root = hasattr(os, "geteuid") and os.geteuid() == 0
         launch_args = ["--noerrdialogs"]
-        # Only Linux root containers require --no-sandbox; on Windows it triggers an unsupported-flag infobar
-        if hasattr(os, "geteuid") and os.geteuid() == 0:
+        ignore_args = ["--enable-automation"]
+        if is_linux_root:
             launch_args.append("--no-sandbox")
+        else:
+            # Playwright defaults chromium_sandbox=False (injecting --no-sandbox);
+            # explicitly enable sandbox & strip default --no-sandbox to eliminate the warning bar
+            ignore_args.append("--no-sandbox")
         if enable_chrome_ext:
             launch_args.extend([disable_extensions_except_args, load_extension_args])
 
@@ -122,9 +127,10 @@ class GameBrowser:
                 self.context = chromium.launch_persistent_context(
                     user_data_dir=utils.sub_folder(Folder.BROWSER_DATA),
                     headless=False,
+                    chromium_sandbox=not is_linux_root,
                     viewport={'width': self.width, 'height': self.height},
                     proxy=proxy_object,
-                    ignore_default_args=["--enable-automation"],
+                    ignore_default_args=ignore_args,
                     args=launch_args,
                 )
             except Exception as e:
