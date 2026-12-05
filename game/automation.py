@@ -11,7 +11,7 @@ import math
 import time
 import random
 import threading
-from typing import Iterable, Iterator
+from typing import Callable, Iterable, Iterator
 
 from common.mj_helper import MjaiType, MSType, MJAI_TILES_19, MJAI_TILES_28, MJAI_TILES_SORTED
 from common.mj_helper import sort_mjai_tiles, cvt_ms2mjai
@@ -21,6 +21,17 @@ from common.utils import UiState, GAME_MODES
 
 from .img_proc import ImgTemp, ScreenState, GameVisual
 from .browser import GameBrowser
+from .cursor import (
+    CursorPhase,
+    CursorProfile,
+    IdleCursorActor,
+    Pt,
+    estimate_approach_ms,
+    gaussian_jitter,
+    sample_hold_ms,
+    sample_hover_ms,
+    sample_right_skewed_ms,
+)
 from .game_state import GameInfo, GameState
 
 
@@ -168,10 +179,13 @@ class ActionStep:
     
 @dataclass
 class ActionStepMove(ActionStep):
-    """ Move mouse to x,y (client res)"""
+    """ Move mouse to x,y (client res) using humanized trajectory"""
     x:float
     y:float
-    steps:int = field(default=5)    # playwright mouse move steps
+    steps:int = field(default=5)    # legacy fallback steps when humanize=False
+    duration_ms:int|None = field(default=None)
+    expressive:bool = field(default=True)
+    is_drag:bool = field(default=False)
     
 @dataclass
 class ActionStepClick(ActionStep):
@@ -204,15 +218,31 @@ class ActionStepDelay(ActionStep):
 class AutomationTask:
     """ Managing automation task and its thread
     an automation task corresponds to performing a bot reaction on game client (e.g. click dahai on web client)"""
-    def __init__(self, br:GameBrowser, name:str, desc:str=""):
+    def __init__(
+        self,
+        br:GameBrowser,
+        name:str,
+        desc:str="",
+        cursor_actor:IdleCursorActor|None=None,
+        cursor_profile:CursorProfile|None=None,
+        on_finish:Callable[[], None]|None=None,
+    ):
         """
         params:
             br(GameBrowser): browser object
             name(str): name for the thread and task
-            desc(str): description of the task, for logging and readability"""
+            desc(str): description of the task, for logging and readability
+            cursor_actor(IdleCursorActor): optional background idle cursor to preempt on mouse steps
+            cursor_profile(CursorProfile): optional session motor profile
+            on_finish(Callable): optional callback invoked in finally when task ends"""
         self.name = name
         self.desc = desc
         self.executor = br
+        self._cursor_actor = cursor_actor
+        self._cursor_profile = cursor_profile
+        self._on_finish = on_finish
+        self._preempted:bool = False
+        self._mouse_is_down:bool = False
         self._stop_event = threading.Event()        # set event to stop running
         self.last_exe_time:float = -1               # timestamp for the last actionstep execution
         
@@ -231,12 +261,36 @@ class AutomationTask:
             return True
         else:
             return False
+
+    def _ensure_cursor_preempted(self):
+        """Preempt background idle wandering right before active mouse input begins."""
+        if not self._preempted and self._cursor_actor is not None:
+            self._cursor_actor.preempt()
+            self._preempted = True
         
     def run_step(self, step:ActionStep):
         """ run single action step"""
-        if isinstance(step, ActionStepMove):
-            self.executor.mouse_move(step.x, step.y, step.steps, True)
+        if isinstance(step, ActionStepDelay):
+            self._stop_event.wait(step.delay)
+        elif isinstance(step, ActionStepMove):
+            self._ensure_cursor_preempted()
+            if getattr(self.executor, "SUPPORTS_HUMAN_CURSOR", False):
+                self.executor.mouse_move(
+                    step.x,
+                    step.y,
+                    step.steps,
+                    True,
+                    duration_ms=step.duration_ms,
+                    humanize=True,
+                    expressive=step.expressive,
+                    is_drag=step.is_drag,
+                    cancel_event=self._stop_event,
+                    profile=self._cursor_profile,
+                )
+            else:
+                self.executor.mouse_move(step.x, step.y, step.steps, True)
         elif isinstance(step, ActionStepClick):
+            self._ensure_cursor_preempted()
             if step.x is not None and step.y is not None:
                 self.executor.mouse_click(step.delay, True, step.x, step.y)
             else:
@@ -244,13 +298,16 @@ class AutomationTask:
                 time.sleep(step.delay/1000) # sleep here instead of in browser thread
                 self.executor.mouse_up(True)
         elif isinstance(step, ActionStepMouseDown):
+            self._ensure_cursor_preempted()
             self.executor.mouse_down(True, step.x, step.y)
+            self._mouse_is_down = True
         elif isinstance(step, ActionStepMouseUp):
+            self._ensure_cursor_preempted()
             self.executor.mouse_up(True)
+            self._mouse_is_down = False
         elif isinstance(step, ActionStepWheel):
+            self._ensure_cursor_preempted()
             self.executor.mouse_wheel(step.dx, step.dy, True)
-        elif isinstance(step, ActionStepDelay):
-            self._stop_event.wait(step.delay)
         else:
             raise NotImplementedError(f"Execution not implemented for step type {type(step)}")
         self.last_exe_time = time.time()
@@ -285,6 +342,20 @@ class AutomationTask:
                         return
                 LOGGER.debug("Finished executing task: %s", self.name)
             finally:
+                if self._mouse_is_down:
+                    try:
+                        self.executor.mouse_up(True)
+                    except Exception:  # pylint: disable=broad-exception-caught
+                        pass
+                    self._mouse_is_down = False
+                if self._preempted and self._cursor_actor is not None:
+                    self._cursor_actor.release()
+                    self._preempted = False
+                if self._on_finish is not None:
+                    try:
+                        self._on_finish()
+                    except Exception:  # pylint: disable=broad-exception-caught
+                        pass
                 if hasattr(action_steps, 'close'):
                     try:
                         action_steps.close()
@@ -323,6 +394,41 @@ class Automation:
         self.auto_guardrail_reason:str = ""
         self.auto_rest_until:float = 0.0
         self._pending_long_rest:bool = False
+
+        # Humanized motor profile and preemptible background idle cursor actor
+        self.cursor_profile = CursorProfile.random_session_profile()
+        self.cursor_actor: IdleCursorActor | None = None
+        if getattr(self.executor, "SUPPORTS_HUMAN_CURSOR", False):
+            self.cursor_actor = IdleCursorActor(
+                browser=self.executor,
+                should_wander=self._should_idle_wander,
+                to_client_coords=self.to_client_coords,
+                profile=self.cursor_profile,
+            )
+
+    def _should_idle_wander(self) -> bool:
+        """Idle cursor only wanders in-game when autoplay and auto_idle_move are both enabled."""
+        return (
+            self.ui_state == UiState.IN_GAME
+            and bool(getattr(self.st, 'enable_automation', False))
+            and bool(getattr(self.st, 'auto_idle_move', False))
+            and self.executor.is_page_normal()
+        )
+
+    def _ensure_cursor_actor_started(self) -> None:
+        if self.cursor_actor is not None and not self.cursor_actor.is_running():
+            self.cursor_actor.start()
+
+    def set_idle_phase(self, phase: CursorPhase) -> None:
+        """Update idle cursor turn phase (OWN vs OTHER)."""
+        if self.cursor_actor is not None:
+            self.cursor_actor.set_phase(phase)
+
+    def shutdown(self) -> None:
+        """Stop active automation tasks and shut down background idle cursor actor."""
+        self.stop_previous()
+        if self.cursor_actor is not None:
+            self.cursor_actor.stop()
 
     def reset_auto_join_session(self) -> None:
         """Reset risk-control counters when user enables auto-join."""
@@ -575,19 +681,64 @@ class Automation:
             LOGGER.error("No automation for unrecognized mjai type: %s", mjai_type)
             return False
         
-        delay = self.get_delay(mjai_action, gi, game_state.last_reaction_time)  # initial delay
-        action_steps:list[ActionStep] = [ActionStepDelay(delay)]
+        delay = self.get_delay(mjai_action, gi, game_state.last_reaction_time)  # total target delay
+        # Estimate initial approach travel time and deduct it from think delay so
+        # think + approach + click matches the delay model's target duration.
+        approach_sec = self._estimate_initial_approach_sec(more_steps)
+        think_delay = max(0.0, delay - approach_sec)
+
+        self._ensure_cursor_actor_started()
+        self.set_idle_phase(CursorPhase.OWN)
+
+        action_steps:list[ActionStep] = [ActionStepDelay(think_delay)]
         action_steps.extend(more_steps)
         pai = mjai_action.get('pai',"")  
         calc_time = game_state.last_reaction_time
         desc = (
             f"Automating action {mjai_type} {pai}"
             f" (step={op_step},"
-            f" calc_time={calc_time:.2f}s, delay={delay:.2f}s, total_delay={calc_time+delay:.2f}s)"
+            f" calc_time={calc_time:.2f}s, think={think_delay:.2f}s, approach~{approach_sec:.2f}s,"
+            f" total_delay={calc_time+delay:.2f}s)"
         )
-        self._task = AutomationTask(self.executor, f"Auto_{mjai_type}_{pai}", desc)
+        task_holder: list[AutomationTask] = []
+
+        def _on_finish():
+            # Only reset phase back to OTHER if no newer task has superseded this one
+            if task_holder and self._task is task_holder[0]:
+                self.set_idle_phase(CursorPhase.OTHER)
+
+        task = AutomationTask(
+            self.executor,
+            f"Auto_{mjai_type}_{pai}",
+            desc,
+            cursor_actor=self.cursor_actor,
+            cursor_profile=self.cursor_profile,
+            on_finish=_on_finish,
+        )
+        task_holder.append(task)
+        self._task = task
         self._task.start_action_steps(action_steps, game_state)
         return True
+
+    def _estimate_initial_approach_sec(self, steps: list[ActionStep]) -> float:
+        """Estimate approach travel time (seconds) to the first move target in `steps`."""
+        first_move = next((s for s in steps if isinstance(s, ActionStepMove)), None)
+        if first_move is None:
+            return 0.0
+        cur = self.executor.get_mouse_pos() if hasattr(self.executor, "get_mouse_pos") else None
+        if cur is None:
+            start = Pt(self.executor.width * 0.5, self.executor.height * 0.5)
+        else:
+            start = Pt(cur[0], cur[1])
+        brisk = not bool(getattr(self.st, 'auto_random_move', False))
+        ms = estimate_approach_ms(
+            start,
+            Pt(first_move.x, first_move.y),
+            self.executor.width,
+            profile=self.cursor_profile,
+            brisk=brisk,
+        )
+        return ms / 1000.0
     
     def randomize_action(self, action:dict, gi:GameInfo) -> dict:
         """ Randomize AI choice among top 3 tile options.
@@ -697,31 +848,38 @@ class Automation:
         
         idx = random.randint(0, 8)
         ex, ey = self.to_client_coords(*self.jitter_target(*Positions.EMOJI_BUTTON, 0.06, 0.06))
-        steps = [ActionStepDelay(random.uniform(1.5, 3.0)), ActionStepMove(ex, ey)]
-        steps.append(ActionStepDelay(random.uniform(0.1, 0.2)))
-        steps.append(ActionStepClick(80, ex, ey))
+        expressive = bool(getattr(self.st, 'auto_random_move', False))
+        steps = [
+            ActionStepDelay(random.uniform(1.5, 3.0)),
+            ActionStepMove(ex, ey, expressive=expressive),
+            ActionStepDelay(sample_hover_ms(self.cursor_profile, brisk=not expressive) / 1000.0),
+            ActionStepClick(sample_hold_ms(self.cursor_profile), ex, ey),
+        ]
         mx, my = self.to_client_coords(*self.jitter_target(*Positions.EMOJIS[idx], 0.15, 0.15))
-        steps.append(ActionStepMove(mx, my))
-        steps.append(ActionStepDelay(random.uniform(0.1, 0.2)))
-        steps.append(ActionStepClick(80, mx, my))
-        self._task = AutomationTask(self.executor, f"SendEmoji{idx}", f"Send emoji {idx}")
+        steps.append(ActionStepMove(mx, my, expressive=expressive))
+        steps.append(ActionStepDelay(sample_hover_ms(self.cursor_profile, brisk=not expressive) / 1000.0))
+        steps.append(ActionStepClick(sample_hold_ms(self.cursor_profile), mx, my))
+        self._task = AutomationTask(
+            self.executor,
+            f"SendEmoji{idx}",
+            f"Send emoji {idx}",
+            cursor_actor=self.cursor_actor,
+            cursor_profile=self.cursor_profile,
+        )
         self._task.start_action_steps(steps, None)
         self.last_emoji_time = time.time()
     
     def automate_idle_mouse_move(self, prob:float):
-        """ move mouse around to avoid AFK. according to probability"""
-        if not self.can_automate(True, UiState.IN_GAME):
+        """Ensure continuous phase-aware idle cursor actor is running during opponents' turns."""
+        _ = prob  # kept for backwards-compatible signature; pacing is driven by IdleCursorActor
+        if not self.can_automate(False, UiState.IN_GAME):
             return False
-        if not self.st.auto_idle_move:
-            return
-
-        roll = random.random()
-        if prob > roll:
-            action_steps = self.steps_move_to_center(False)
-            action_steps += self.steps_move_to_center(False)
-            action_steps += self.steps_move_to_center(False)
-            self._task = AutomationTask(self.executor, "IdleMove", "Move mouse around in other's turn")
-            self._task.start_action_steps(action_steps, None)
+        if not getattr(self.st, 'auto_idle_move', False):
+            return False
+        self._ensure_cursor_actor_started()
+        if not self.is_running_execution():
+            self.set_idle_phase(CursorPhase.OTHER)
+        return True
         
     
     def steps_action_dahai(self, mjai_action:dict, gi:GameInfo) -> list[ActionStep]:
@@ -747,16 +905,19 @@ class Automation:
             idx = gi.my_tehai.index(dahai)
             x, y = Positions.TEHAI_X[idx], Positions.TEHAI_Y
 
-        # Apply safe random click-position offset inside the tile (tile size ~0.78 x 1.15)
+        # Apply safe truncated-Gaussian click-position offset inside the tile (tile size ~0.78 x 1.15)
         jx, jy = self.jitter_target(x, y, 0.14, 0.20)
-        steps = self.steps_randomized_move(jx, jy)
+        steps = self.steps_randomized_move(jx, jy, allow_pre_glance=True)
         tx, ty = self.to_client_coords(jx, jy)
         # drag or click to dahai
         if self.st.auto_dahai_drag:
             steps += self.steps_mouse_drag_to_center(tx, ty)
         else:
             steps += self.steps_mouse_click(tx, ty)
-            steps += self.steps_move_to_center(True)  # move to screen center to avoid highlighting a tile.
+            # Natural post-discard relaxation: drift off the hand row most of the time so tiles aren't stuck hovered;
+            # when continuous idle wandering is active, occasionally rest naturally and let IdleCursorActor take over.
+            if not getattr(self.st, 'auto_idle_move', False) or random.random() < 0.65:
+                steps += self.steps_move_to_center(True)
         return steps
     
     
@@ -879,70 +1040,81 @@ class Automation:
     
     @staticmethod
     def jitter_target(x:float, y:float, dx:float=0.18, dy:float=0.10) -> tuple[float, float]:
-        """Return target (x, y) with a safe random offset in 16x9 logical coordinates."""
-        jx = max(0.05, min(15.95, x + random.uniform(-dx, dx)))
-        jy = max(0.05, min(8.95, y + random.uniform(-dy, dy)))
-        return (jx, jy)
+        """Return target (x, y) with a safe truncated-Gaussian offset in 16x9 logical coordinates."""
+        return gaussian_jitter(x, y, dx, dy)
 
-    def steps_randomized_move(self, x:float, y:float) -> list[ActionStep]:
-        """ generate list of steps for a randomized mouse move
-        Params:
-            x, y: target position in 16x9 resolution
-            random_moves(int): number of random moves before target. None -> use settings"""
-        steps = []
-        if self.st.auto_random_move:  # random moves, within (-0.5, 0.5) x screen size of target      
-            for _i in range(3):
-                rx = x + 16*random.uniform(-0.5, 0.5)
-                rx = max(0, min(16, rx))
-                ry = y + 9*random.uniform(-0.5, 0.5)
-                ry = max(0, min(9, ry))
-                cx, cy = self.to_client_coords(rx, ry)
-                steps.append(ActionStepMove(cx, cy, random.randint(2, 5)))
-                steps.append(ActionStepDelay(random.uniform(0.05, 0.11)))
-        # then move to target
+    def steps_randomized_move(
+        self, x:float, y:float, *, allow_pre_glance:bool=False
+    ) -> list[ActionStep]:
+        """Generate humanized mouse approach steps to target (x, y) in 16x9 resolution.
+
+        Replaces legacy full-screen 3-point zigzag with smooth curved minimum-jerk trajectory;
+        when `auto_random_move` and `allow_pre_glance` are enabled, occasionally adds a subtle
+        nearby pre-aim glance (like comparing adjacent tiles) before landing on target.
+        """
+        steps: list[ActionStep] = []
+        expressive = bool(getattr(self.st, 'auto_random_move', False))
+        if expressive and allow_pre_glance and random.random() < 0.28:
+            # Subtle nearby hesitation glance (within ~1.8 logical units, clamped safely inside table)
+            gx = max(1.8, min(14.0, x + random.choice((-1.0, 1.0)) * random.uniform(0.7, 1.9)))
+            gy = max(5.8, min(8.6, y + random.uniform(-0.45, 0.25)))
+            cx, cy = self.to_client_coords(gx, gy)
+            steps.append(ActionStepMove(cx, cy, expressive=True))
+            steps.append(ActionStepDelay(sample_right_skewed_ms(60, 165) / 1000.0))
+
         tx, ty = self.to_client_coords(x, y)
-        steps.append(ActionStepMove(tx, ty, random.randint(2, 5)))
+        steps.append(ActionStepMove(tx, ty, expressive=expressive))
         return steps
     
     def steps_randomized_move_click(
         self, x:float, y:float, jitter_x:float=0.22, jitter_y:float=0.12
     ) -> list[ActionStep]:
-        """Move and atomically click at target (x, y) with safe random click-position offset."""
+        """Move and atomically click at target (x, y) with safe Gaussian offset and natural timing."""
         jx, jy = self.jitter_target(x, y, jitter_x, jitter_y)
+        expressive = bool(getattr(self.st, 'auto_random_move', False))
         steps = self.steps_randomized_move(jx, jy)
-        steps.append(ActionStepDelay(random.uniform(0.3, 0.5)))
+        steps.append(ActionStepDelay(sample_hover_ms(self.cursor_profile, brisk=not expressive) / 1000.0))
         tx, ty = self.to_client_coords(jx, jy)
-        steps.append(ActionStepClick(random.randint(60, 100), tx, ty))
+        steps.append(ActionStepClick(sample_hold_ms(self.cursor_profile), tx, ty))
         return steps
     
     def steps_mouse_click(self, tx:float|None=None, ty:float|None=None) -> list[ActionStep]:
-        """ generate list of steps for a simple mouse click"""
-        steps = []
-        steps.append(ActionStepDelay(random.uniform(0.2, 0.4)))
-        steps.append(ActionStepClick(random.randint(60, 100), tx, ty))
+        """Generate natural hover-dwell + click steps."""
+        expressive = bool(getattr(self.st, 'auto_random_move', False))
+        steps: list[ActionStep] = []
+        steps.append(ActionStepDelay(sample_hover_ms(self.cursor_profile, brisk=not expressive) / 1000.0))
+        steps.append(ActionStepClick(sample_hold_ms(self.cursor_profile), tx, ty))
         return steps
     
     def steps_mouse_drag_to_center(self, tx:float|None=None, ty:float|None=None) -> list[ActionStep]:
-        """ steps for dragging to center (e.g. for dahai)"""
-        steps = []
-        steps.append(ActionStepDelay(random.uniform(0.1, 0.3)))
+        """Steps for smoothly dragging a tile to the table center (for dahai)."""
+        steps: list[ActionStep] = []
+        steps.append(ActionStepDelay(sample_right_skewed_ms(40, 110) / 1000.0))
         steps.append(ActionStepMouseDown(tx, ty))
-        steps += self.steps_move_to_center(False)
-        steps.append(ActionStepDelay(random.uniform(0.1, 0.3)))
+        steps.append(ActionStepDelay(sample_right_skewed_ms(30, 80) / 1000.0))
+        steps += self.steps_move_to_center(False, is_drag=True)
+        steps.append(ActionStepDelay(sample_right_skewed_ms(35, 95) / 1000.0))
         steps.append(ActionStepMouseUp())
         return steps
     
-    def steps_move_to_center(self, ignore_step_change:bool=False) -> list[ActionStep]: 
-        """ get action steps for moving the mouse to screen center""" 
-        # Ignore step change (even during other players' turns) 
-        steps = []
-        delay_step = ActionStepDelay(random.uniform(0.2, 0.3))
-        delay_step.ignore_step_change = ignore_step_change
-        steps.append(delay_step)
+    def steps_move_to_center(
+        self, ignore_step_change:bool=False, *, is_drag:bool=False
+    ) -> list[ActionStep]: 
+        """Generate humanized steps for moving/dragging the mouse into the central table area."""
+        steps: list[ActionStep] = []
+        if not is_drag:
+            delay_step = ActionStepDelay(sample_right_skewed_ms(90, 240) / 1000.0)
+            delay_step.ignore_step_change = ignore_step_change
+            steps.append(delay_step)
         
-        xmid, ymid = 16 * random.uniform(0.25, 0.75), 9 * random.uniform(0.25, 0.75)
+        xmid, ymid = gaussian_jitter(8.0, 4.7, 3.2, 1.8, x_bounds=(4.2, 11.8), y_bounds=(2.4, 6.6))
         cx, cy = self.to_client_coords(xmid, ymid)
-        move_step = ActionStepMove(cx, cy, random.randint(2, 5))
+        move_step = ActionStepMove(
+            cx,
+            cy,
+            expressive=bool(getattr(self.st, 'auto_random_move', False)),
+            is_drag=is_drag,
+        )
         move_step.ignore_step_change = ignore_step_change
         steps.append(move_step)
         return steps
@@ -966,18 +1138,22 @@ class Automation:
         if self.ui_state != UiState.IN_GAME:
             self.stop_previous()
             self.ui_state = UiState.MAIN_MENU
+            self.set_idle_phase(CursorPhase.OTHER)
 
     def on_enter_game(self):
         """ enter game handler"""
         self.stop_previous()
         self.auto_guardrail_reason = ""
         self.ui_state = UiState.IN_GAME
+        self._ensure_cursor_actor_started()
+        self.set_idle_phase(CursorPhase.OTHER)
 
     def on_end_game(self):
         """ end game handler"""
         self.stop_previous()
         if self.ui_state != UiState.NOT_RUNNING:
             self.ui_state = UiState.GAME_ENDING
+        self.set_idle_phase(CursorPhase.OTHER)
         # if auto next. go to lobby, then next
         
     def on_exit_lobby(self):
@@ -985,6 +1161,7 @@ class Automation:
         if self.ui_state != UiState.IN_GAME:
             self.stop_previous()
             self.ui_state = UiState.NOT_RUNNING
+            self.set_idle_phase(CursorPhase.OTHER)
    
     def automate_end_game(self):
         """Automate Game end go back to menu"""  
@@ -994,7 +1171,13 @@ class Automation:
             return False
         self.stop_previous()
 
-        self._task = AutomationTask(self.executor, END_GAME, "Going back to main menu from game ending")
+        self._task = AutomationTask(
+            self.executor,
+            END_GAME,
+            "Going back to main menu from game ending",
+            cursor_actor=self.cursor_actor,
+            cursor_profile=self.cursor_profile,
+        )
         self._task.start_action_steps(self._end_game_iter(), None)
         return True
         
@@ -1013,15 +1196,23 @@ class Automation:
         yield ActionStepDelay(random.uniform(0.18, 0.32))
         cur_state, _ncc, _mad = self.g_v.detect_screen_state()
         if cur_state != expected_state:
+            # Hovering the mouse over the target button (e.g. gold '确认' / '←' / '×') triggers
+            # Majsoul's hover glow/scale animation, which can make that single ROI drop to UNKNOWN.
+            # Only abort if the screen actually transitioned into another recognized state (e.g. MAIN_MENU).
+            if cur_state != ScreenState.UNKNOWN:
+                LOGGER.debug(
+                    "Screen state changed mid-move (%s -> %s), skipping click at (%.2f, %.2f)",
+                    expected_state.name, cur_state.name, jx, jy,
+                )
+                if cur_state == ScreenState.MAIN_MENU:
+                    self.ui_state = UiState.MAIN_MENU
+                return
             LOGGER.debug(
-                "Screen state changed mid-move (%s -> %s), skipping click at (%.2f, %.2f)",
-                expected_state.name, cur_state.name, jx, jy,
+                "Mid-move re-check returned UNKNOWN while hovering %s; proceeding with click",
+                expected_state.name,
             )
-            if cur_state == ScreenState.MAIN_MENU:
-                self.ui_state = UiState.MAIN_MENU
-            return
         tx, ty = self.to_client_coords(jx, jy)
-        yield ActionStepClick(random.randint(60, 100), tx, ty)
+        yield ActionStepClick(sample_hold_ms(self.cursor_profile), tx, ty)
 
     def _end_game_iter(self) -> Iterator[ActionStep]:
         """Single-screenshot multi-state machine for exiting end-game screens back to Main Menu."""
@@ -1087,7 +1278,13 @@ class Automation:
             return False
         self.stop_previous()
         desc = f"Joining game (level={self.st.auto_join_level}, mode={self.st.auto_join_mode})"
-        self._task = AutomationTask(self.executor, JOIN_GAME, desc)
+        self._task = AutomationTask(
+            self.executor,
+            JOIN_GAME,
+            desc,
+            cursor_actor=self.cursor_actor,
+            cursor_profile=self.cursor_profile,
+        )
         self._task.start_action_steps(self._join_game_iter(), None)
         return True
     

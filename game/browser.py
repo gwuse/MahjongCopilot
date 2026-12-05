@@ -15,18 +15,44 @@ from playwright.sync_api import sync_playwright, BrowserContext, Page
 from common import utils
 from common.utils import Folder, FPSCounter, list_children
 from common.log_helper import LOGGER
+from .cursor import (
+    CanvasBounds,
+    CursorProfile,
+    MAX_CLICK_JIGGLE_PX,
+    Pt,
+    estimate_approach_ms,
+    generate_approach,
+    generate_drag,
+    play_trajectory,
+)
+
+def _build_launch_env(base_env: dict | None = None) -> dict[str, str]:
+    """Return process env with Chromium Google API key placeholders set to suppress missing-key infobar."""
+    env = dict(os.environ if base_env is None else base_env)
+    for key in ("GOOGLE_API_KEY", "GOOGLE_DEFAULT_CLIENT_ID", "GOOGLE_DEFAULT_CLIENT_SECRET"):
+        if not env.get(key):
+            env[key] = "no"
+    return env
+
 
 class GameBrowser:
     """ Wrapper for Playwright browser controlling maj-soul operations
     Browser runs in a thread, and actions are queued to be processed by the thread"""
 
+    SUPPORTS_HUMAN_CURSOR = True
+
     def __init__(self, width:int, height:int):
         """ Set browser with viewport size (width, height)"""
         self.width = width
         self.height = height
+        self._target_width = width
+        self._target_height = height
         self._action_queue = queue.Queue()       # thread safe queue for actions
         self._stop_event = threading.Event()    # set this event to stop processing actions
         self._browser_thread = None
+        self._mouse_pos_lock = threading.Lock()
+        self._cursor_gen_lock = threading.Lock()
+        self._cursor_gen: int = 0
 
         self.init_vars()
 
@@ -40,13 +66,20 @@ class GameBrowser:
         self._page_title:str = None
         self._last_update_time:float = 0
         self.zoomlevel_check:float = None
+        self._base_dpr:float | None = None
+        self._last_seen_inner: tuple[int, int] | None = None
+        self._stable_inner_ticks: int = 0
+        self._last_snap_attempt: tuple[int, int] | None = None
 
         # overlay info
-        self._canvas_id = None              # for overlay
+        self._canvas_id = None              # for HUD overlay
+        self._cursor_canvas_id = None       # for virtual mouse cursor & trail overlay
         self._last_botleft_text = None
         self._last_guide = None
         self._last_indicators = None
-        self._mouse_pos: tuple[float, float] | None = None
+        with self._mouse_pos_lock:
+            self._mouse_pos: tuple[float, float] | None = None
+        self.bump_cursor_gen()
         self._cdp_session = None
 
     def __del__(self):
@@ -66,8 +99,10 @@ class GameBrowser:
             return
         if width is not None:
             self.width = width
+            self._target_width = width
         if height is not None:
             self.height = height
+            self._target_height = height
         self._clear_action_queue()
         self._stop_event.clear()
         self._browser_thread = threading.Thread(
@@ -110,7 +145,13 @@ class GameBrowser:
             except Exception:  # pylint: disable=broad-exception-caught
                 pass
         is_linux_root = hasattr(os, "geteuid") and os.geteuid() == 0
-        launch_args = ["--noerrdialogs"]
+        # Initial outer window estimate (refined via CDP Browser.setWindowBounds right after launch)
+        init_win_w = max(640, int(self._target_width) + 16)
+        init_win_h = max(420, int(self._target_height) + 92)
+        launch_args = [
+            "--noerrdialogs",
+            f"--window-size={init_win_w},{init_win_h}",
+        ]
         ignore_args = ["--enable-automation"]
         if is_linux_root:
             launch_args.append("--no-sandbox")
@@ -120,18 +161,22 @@ class GameBrowser:
             ignore_args.append("--no-sandbox")
         if enable_chrome_ext:
             launch_args.extend([disable_extensions_except_args, load_extension_args])
+        launch_env = _build_launch_env()
 
         with sync_playwright() as playwright:
             try:
                 chromium = playwright.chromium
+                # Use no_viewport=True so page content always fills the real Chrome window
+                # (eliminates Playwright's fixed-viewport black bar when infobars vanish or window resizes)
                 self.context = chromium.launch_persistent_context(
                     user_data_dir=utils.sub_folder(Folder.BROWSER_DATA),
                     headless=False,
                     chromium_sandbox=not is_linux_root,
-                    viewport={'width': self.width, 'height': self.height},
+                    no_viewport=True,
                     proxy=proxy_object,
                     ignore_default_args=ignore_args,
                     args=launch_args,
+                    env=launch_env,
                 )
             except Exception as e:
                 LOGGER.error('Error launching the browser: %s', e, exc_info=True)
@@ -140,6 +185,7 @@ class GameBrowser:
             try:
                 # Reuse persistent context's initial page to avoid leaving a stray blank tab
                 self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
+                self._fit_window_to_inner_size(self._target_width, self._target_height)
                 for attempt in range(2):
                     try:
                         self.page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -150,6 +196,7 @@ class GameBrowser:
                             time.sleep(0.8)
                         else:
                             raise
+                self._fit_window_to_inner_size(self._target_width, self._target_height)
             except Exception as e:
                 LOGGER.error('Error opening page. Check if certificate is installed. \n%s', e)
 
@@ -164,18 +211,22 @@ class GameBrowser:
                             LOGGER.info("Active page closed; adopting remaining open browser tab.")
                             self.page = open_pages[-1]
                             self._canvas_id = None
+                            self._cursor_canvas_id = None
                             self._cdp_session = None
+                            self._base_dpr = None
+                            self._last_seen_inner = None
+                            self._stable_inner_ticks = 0
+                            self._last_snap_attempt = None
                             self._last_update_time = 0
                         else:
                             LOGGER.info("All browser pages closed. exiting browser thread.")
                             break
 
-                    if time.time() - self._last_update_time > 1:
+                    if time.time() - self._last_update_time > 0.6:
                         try:
                             title = self.page.title()
                             self._page_title = title if title else (self._page_title or "Majsoul")
-                            # check zoom level
-                            self.zoomlevel_check = self.page.evaluate("() => window.devicePixelRatio")
+                            self._sync_viewport_and_window()
                             self._last_update_time = time.time()
                         except TargetClosedError:
                             if self.page.is_closed():
@@ -224,6 +275,150 @@ class GameBrowser:
             except queue.Empty:
                 break
 
+    def _get_cdp_session(self):
+        """Return cached CDP session for active page, creating one if needed."""
+        if self._cdp_session is None and self.context is not None and self.page is not None:
+            self._cdp_session = self.context.new_cdp_session(self.page)
+        return self._cdp_session
+
+    def _resize_overlay_canvases(self, width: int, height: int) -> None:
+        """Keep HUD and virtual-cursor overlay canvases matched to live viewport dimensions."""
+        ids = [cid for cid in (self._canvas_id, self._cursor_canvas_id) if cid]
+        if not ids or self.page is None or self.page.is_closed():
+            return
+        js_ids = json.dumps(ids)
+        try:
+            self.page.evaluate(
+                f"(() => {{ for (const id of {js_ids}) {{ "
+                f"const c = document.getElementById(id); "
+                f"if (c) {{ c.width = {int(width)}; c.height = {int(height)}; }} "
+                f"}} }})()"
+            )
+            self._last_botleft_text = None
+            self._last_guide = None
+            self._last_indicators = None
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass
+
+    def _apply_live_viewport(self, inner_w: int, inner_h: int) -> None:
+        """Update tracked viewport size and resize overlays when window inner size changes."""
+        if inner_w < 100 or inner_h < 100:
+            return
+        if inner_w != self.width or inner_h != self.height:
+            LOGGER.debug("Viewport synced: %dx%d -> %dx%d", self.width, self.height, inner_w, inner_h)
+            self.width = inner_w
+            self.height = inner_h
+            self._resize_overlay_canvases(inner_w, inner_h)
+
+    def _fit_window_to_inner_size(self, target_w: int, target_h: int) -> tuple[int, int] | None:
+        """Resize outer Chrome window via CDP so inner content area matches (target_w, target_h) with zero black bars.
+
+        Returns the resulting (inner_w, inner_h), or None if window is maximized/fullscreen/unavailable.
+        """
+        if self.page is None or self.page.is_closed():
+            return None
+        try:
+            cdp = self._get_cdp_session()
+            if cdp is None:
+                return None
+            win_info = cdp.send("Browser.getWindowForTarget")
+            win_id = win_info.get("windowId")
+            bounds = win_info.get("bounds") or {}
+            if win_id is None or bounds.get("windowState", "normal") != "normal":
+                return None
+
+            dims = self.page.evaluate("() => [window.innerWidth, window.innerHeight]")
+            if not dims or len(dims) < 2:
+                return None
+            cur_w, cur_h = int(round(dims[0])), int(round(dims[1]))
+            if cur_w < 100 or cur_h < 100:
+                return None
+
+            outer_w = int(round(bounds.get("width", cur_w)))
+            outer_h = int(round(bounds.get("height", cur_h)))
+            chrome_w = max(0, min(120, outer_w - cur_w))
+            chrome_h = max(0, min(260, outer_h - cur_h))
+
+            want_w = max(480, int(round(target_w)))
+            want_h = max(270, int(round(target_h)))
+            if abs(cur_w - want_w) > 1 or abs(cur_h - want_h) > 1:
+                cdp.send(
+                    "Browser.setWindowBounds",
+                    {
+                        "windowId": win_id,
+                        "bounds": {
+                            "width": want_w + chrome_w,
+                            "height": want_h + chrome_h,
+                        },
+                    },
+                )
+                dims = self.page.evaluate("() => [window.innerWidth, window.innerHeight]")
+                if dims and len(dims) >= 2:
+                    cur_w, cur_h = int(round(dims[0])), int(round(dims[1]))
+
+            self._apply_live_viewport(cur_w, cur_h)
+            return (cur_w, cur_h)
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            LOGGER.debug("Window bounds fit skipped: %s", e)
+            self._cdp_session = None
+            return None
+
+    def _sync_viewport_and_window(self) -> None:
+        """Sync live viewport dimensions, relative browser zoom, and snap normal windows to exact 16:9."""
+        if self.page is None or self.page.is_closed():
+            return
+        metrics = self.page.evaluate(
+            "() => [window.innerWidth, window.innerHeight, "
+            "window.devicePixelRatio || 1, (window.visualViewport && window.visualViewport.scale) || 1]"
+        )
+        if not metrics or len(metrics) < 4:
+            return
+
+        inner_w = int(round(metrics[0]))
+        inner_h = int(round(metrics[1]))
+        dpr = float(metrics[2]) or 1.0
+        vv_scale = float(metrics[3]) or 1.0
+
+        # Track zoom relative to initial OS DPI so 125%/150% HiDPI screens do not false-alarm CHECK_ZOOM
+        if self._base_dpr is None and dpr > 0:
+            self._base_dpr = dpr
+        base_dpr = self._base_dpr or 1.0
+        self.zoomlevel_check = (dpr / base_dpr) * vv_scale
+
+        if inner_w < 100 or inner_h < 100:
+            return
+        self._apply_live_viewport(inner_w, inner_h)
+
+        # Wait until window size has been stable (not actively being dragged) before snapping 16:9
+        cur_pair = (inner_w, inner_h)
+        if cur_pair == self._last_seen_inner:
+            self._stable_inner_ticks += 1
+        else:
+            self._last_seen_inner = cur_pair
+            self._stable_inner_ticks = 1
+
+        ideal_h = max(270, int(round(inner_w * 9.0 / 16.0)))
+        if abs(inner_h - ideal_h) <= 2:
+            self._last_snap_attempt = None
+            return
+
+        if self._stable_inner_ticks < 2 or cur_pair == self._last_snap_attempt:
+            return
+
+        self._last_snap_attempt = cur_pair
+        fitted = self._fit_window_to_inner_size(inner_w, ideal_h)
+        if fitted is None:
+            return
+        new_w, new_h = fitted
+        # If OS screen height clamped the window below ideal_h, fit width to actual_h instead
+        if abs(new_h - ideal_h) > 4:
+            fit_w = max(480, int(round(new_h * 16.0 / 9.0)))
+            fitted2 = self._fit_window_to_inner_size(fit_w, new_h)
+            if fitted2 is not None:
+                new_w, new_h = fitted2
+        self._last_seen_inner = (new_w, new_h)
+        self._last_snap_attempt = (new_w, new_h)
+
     def stop(self, join_thread:bool=False):
         """ Shutdown browser thread"""
         if self.is_running():
@@ -255,42 +450,134 @@ class GameBrowser:
             return False
         return True
 
-    def mouse_move(self, x:int, y:int, steps:int=5, blocking:bool=False):
-        """ Queue action: mouse move to (x,y) on viewport
-        if block, wait until action is done"""
-        finish_event = threading.Event()
-        self._action_queue.put(lambda: self._action_mouse_move(x, y, steps, finish_event))
-        if blocking:
-            finish_event.wait()
+    def is_cursor_overlay_working(self):
+        """Return True if virtual mouse cursor overlay canvas is active."""
+        return self.page is not None and self._cursor_canvas_id is not None
 
-    def mouse_click(self, delay:float=80, blocking:bool=False, x:float|None=None, y:float|None=None):
-        """ Queue action: mouse click at (x,y) on viewport (or current pos if x/y None).
-        if blocking, wait until action is done"""
-        finish_event = threading.Event()
-        self._action_queue.put(lambda: self._action_mouse_click(delay, finish_event, x, y))
-        if blocking:
-            finish_event.wait()
+    def start_cursor_overlay(self):
+        """Queue action: enable virtual mouse cursor & trajectory visualization overlay."""
+        self._action_queue.put(self._action_start_cursor_overlay)
 
-    def mouse_down(self, blocking:bool=False, x:float|None=None, y:float|None=None):
-        """ Queue action: mouse down on page (moves to x,y first if specified)"""
+    def stop_cursor_overlay(self):
+        """Queue action: disable virtual mouse cursor overlay."""
+        self._action_queue.put(self._action_stop_cursor_overlay)
+
+    def get_mouse_pos(self) -> tuple[float, float] | None:
+        """Return last known virtual cursor position (x, y) in viewport pixels."""
+        with self._mouse_pos_lock:
+            return self._mouse_pos
+
+    def _set_mouse_pos(self, x: float, y: float) -> None:
+        with self._mouse_pos_lock:
+            self._mouse_pos = (float(x), float(y))
+
+    def get_cursor_gen(self) -> int:
+        """Return current cursor generation token (incremented when active gestures preempt idle)."""
+        with self._cursor_gen_lock:
+            return self._cursor_gen
+
+    def bump_cursor_gen(self) -> int:
+        """Increment cursor generation so any already-queued stale idle move points become no-ops."""
+        with self._cursor_gen_lock:
+            self._cursor_gen += 1
+            return self._cursor_gen
+
+    def _wait_for_finish(
+        self,
+        finish_event: threading.Event,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        while not finish_event.wait(timeout=0.05):
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            if self._stop_event.is_set():
+                return
+            if self._browser_thread is not None and not self._browser_thread.is_alive():
+                return
+
+    def mouse_move_point_if_gen(self, x: float, y: float, gen: int) -> bool:
+        """Queue a single non-blocking idle move point guarded by cursor generation.
+
+        Drops the point if generation changed or queue is already backlogged.
+        """
+        if self.get_cursor_gen() != gen:
+            return False
+        if self._action_queue.qsize() > 6:
+            return False
+        self._action_queue.put(lambda: self._action_mouse_move_point_if_gen(x, y, gen))
+        return True
+
+    def mouse_move(
+        self,
+        x: float,
+        y: float,
+        steps: int = 5,
+        blocking: bool = False,
+        *,
+        duration_ms: int | None = None,
+        humanize: bool = True,
+        expressive: bool = True,
+        is_drag: bool = False,
+        cancel_event: threading.Event | None = None,
+        profile: CursorProfile | None = None,
+    ):
+        """Queue action: mouse move to (x, y) on viewport.
+
+        When `humanize=True` (default), generates a smooth curved minimum-jerk trajectory
+        from the last tracked cursor position with 8ms cadence and optional overshoot.
+        """
+        finish_event = threading.Event()
+        self._action_queue.put(
+            lambda: self._action_mouse_move(
+                x, y, steps, finish_event,
+                duration_ms=duration_ms,
+                humanize=humanize,
+                expressive=expressive,
+                is_drag=is_drag,
+                cancel_event=cancel_event,
+                profile=profile,
+            )
+        )
+        if blocking:
+            self._wait_for_finish(finish_event, cancel_event)
+
+    def mouse_click(
+        self,
+        delay: float = 80,
+        blocking: bool = False,
+        x: float | None = None,
+        y: float | None = None,
+        *,
+        jiggle: bool = True,
+    ):
+        """Queue action: mouse click at (x, y) on viewport (or current pos if x/y None)."""
+        finish_event = threading.Event()
+        self._action_queue.put(
+            lambda: self._action_mouse_click(delay, finish_event, x, y, jiggle=jiggle)
+        )
+        if blocking:
+            self._wait_for_finish(finish_event)
+
+    def mouse_down(self, blocking: bool = False, x: float | None = None, y: float | None = None):
+        """Queue action: mouse down on page (moves to x, y first if specified)."""
         finish_event = threading.Event()
         self._action_queue.put(lambda: self._action_mouse_down(finish_event, x, y))
         if blocking:
-            finish_event.wait()
+            self._wait_for_finish(finish_event)
 
-    def mouse_up(self,blocking:bool=False):
-        """ Queue action: mouse up on page"""
+    def mouse_up(self, blocking: bool = False):
+        """Queue action: mouse up on page."""
         finish_event = threading.Event()
         self._action_queue.put(lambda: self._action_mouse_up(finish_event))
         if blocking:
-            finish_event.wait()
+            self._wait_for_finish(finish_event)
 
-    def mouse_wheel(self, dx:float, dy:float, blocking:bool=False):
-        """ Queue action for mouse wheel"""
+    def mouse_wheel(self, dx: float, dy: float, blocking: bool = False):
+        """Queue action for mouse wheel."""
         finish_event = threading.Event()
         self._action_queue.put(lambda: self._action_mouse_wheel(dx, dy, finish_event))
         if blocking:
-            finish_event.wait()
+            self._wait_for_finish(finish_event)
 
     def auto_hu(self):
         """ Queue action: Autohu action"""
@@ -364,36 +651,357 @@ class GameBrowser:
         else:
             return res
 
-    def _action_mouse_move(self, x:int, y:int, steps:int, finish_event:threading.Event):
-        """ move mouse to (x,y) with steps, and set finish_event when done"""
-        self.page.mouse.move(x=x, y=y, steps=steps)
-        finish_event.set()
+    def _render_cursor_marker(self, x: float, y: float, kind: str = "move") -> None:
+        """Update the click-through virtual cursor overlay canvas if enabled (never raises)."""
+        if not self._cursor_canvas_id or self.page is None or self.page.is_closed():
+            return
+        if not hasattr(self.page, "evaluate"):
+            return
+        try:
+            ok = self.page.evaluate(
+                f"(() => {{ const c = document.getElementById('{self._cursor_canvas_id}'); "
+                f"if (!c || !c.__mcCursorUpdate) return false; "
+                f"c.__mcCursorUpdate({x:.2f}, {y:.2f}, {json.dumps(kind)}); return true; }})()"
+            )
+            if ok is False:
+                # Page reloaded/replaced DOM -> allow BotManager loop to recreate cursor canvas
+                self._cursor_canvas_id = None
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass
 
-    def _action_mouse_click(self, delay:float, finish_event:threading.Event, x:float|None=None, y:float|None=None):
-        """ Atomic mouse click at explicit (x, y) so physical cursor inside window cannot hijack clicks."""
-        if x is not None and y is not None:
-            self.page.mouse.click(x=x, y=y, delay=delay)
-        else:
+    def _action_start_cursor_overlay(self):
+        """Create dedicated click-through canvas for visualizing virtual mouse position & trail."""
+        if self.is_cursor_overlay_working() or self.page is None or self.page.is_closed():
+            return
+        cid = "mc_cur_" + utils.random_str(8)
+        js_code = f"""(() => {{
+            const canvas = document.createElement('canvas');
+            canvas.id = '{cid}';
+            canvas.width = {self.width};
+            canvas.height = {self.height};
+            canvas.style.position = 'fixed';
+            canvas.style.left = '0';
+            canvas.style.top = '0';
+            canvas.style.zIndex = '9999999';
+            canvas.style.pointerEvents = 'none';
+            document.body.appendChild(canvas);
+
+            const ctx = canvas.getContext('2d');
+            const trail = [];
+            const ripples = [];
+            let cur = null;
+            let pressed = false;
+            let rafId = null;
+
+            const colors = {{
+                idle: '#40C4FF',
+                move: '#00E676',
+                drag: '#00E676',
+                down: '#FFAB40',
+                up: '#00E676',
+            }};
+
+            function drawFrame(now) {{
+                rafId = null;
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+                // Drop expired trail points (650ms lifetime) & ripples (380ms lifetime)
+                const trailTtl = 650;
+                while (trail.length > 0 && now - trail[0].t > trailTtl) trail.shift();
+                while (ripples.length > 0 && now - ripples[0].t > 380) ripples.shift();
+
+                // 1. Fading tapered trajectory trail
+                if (trail.length >= 2) {{
+                    ctx.lineCap = 'round';
+                    ctx.lineJoin = 'round';
+                    for (let i = 1; i < trail.length; i++) {{
+                        const p0 = trail[i - 1];
+                        const p1 = trail[i];
+                        const age = (now - p1.t) / trailTtl;
+                        const alpha = Math.max(0, (1 - age) * 0.72);
+                        if (alpha <= 0.01) continue;
+                        ctx.beginPath();
+                        ctx.moveTo(p0.x, p0.y);
+                        ctx.lineTo(p1.x, p1.y);
+                        ctx.strokeStyle = p1.kind === 'idle'
+                            ? `rgba(64, 196, 255, ${{alpha.toFixed(3)}})`
+                            : `rgba(0, 230, 118, ${{alpha.toFixed(3)}})`;
+                        ctx.lineWidth = Math.max(1.2, (1 - age) * 3.2);
+                        ctx.stroke();
+                    }}
+                }}
+
+                // 2. Click / press ripples
+                for (const r of ripples) {{
+                    const p = Math.min(1, (now - r.t) / 380);
+                    const rad = 6 + p * 22;
+                    const alpha = (1 - p) * 0.85;
+                    ctx.beginPath();
+                    ctx.arc(r.x, r.y, rad, 0, Math.PI * 2);
+                    ctx.strokeStyle = `rgba(255, 171, 64, ${{alpha.toFixed(3)}})`;
+                    ctx.lineWidth = 2.2 * (1 - p * 0.5);
+                    ctx.stroke();
+                }}
+
+                // 3. Current virtual cursor crosshair & glowing dot
+                if (cur) {{
+                    const col = pressed ? '#FFAB40' : (colors[cur.kind] || '#00E676');
+                    const x = cur.x, y = cur.y;
+                    ctx.save();
+                    // Dark contrast halo so marker stays crisp over bright white tiles
+                    ctx.beginPath();
+                    ctx.arc(x, y, pressed ? 6.5 : 8.5, 0, Math.PI * 2);
+                    ctx.strokeStyle = 'rgba(0, 0, 0, 0.75)';
+                    ctx.lineWidth = 3.5;
+                    ctx.stroke();
+
+                    ctx.beginPath();
+                    ctx.arc(x, y, pressed ? 6.5 : 8.5, 0, Math.PI * 2);
+                    ctx.strokeStyle = col;
+                    ctx.lineWidth = 2.0;
+                    ctx.stroke();
+
+                    // Tiny 4-tick crosshair
+                    ctx.strokeStyle = col;
+                    ctx.lineWidth = 1.4;
+                    const g = pressed ? 9.5 : 11.5;
+                    const l = g + 4.5;
+                    ctx.beginPath();
+                    ctx.moveTo(x - l, y); ctx.lineTo(x - g, y);
+                    ctx.moveTo(x + g, y); ctx.lineTo(x + l, y);
+                    ctx.moveTo(x, y - l); ctx.lineTo(x, y - g);
+                    ctx.moveTo(x, y + g); ctx.lineTo(x, y + l);
+                    ctx.stroke();
+
+                    // Center core dot
+                    ctx.beginPath();
+                    ctx.arc(x, y, 2.6, 0, Math.PI * 2);
+                    ctx.fillStyle = col;
+                    ctx.fill();
+                    ctx.restore();
+                }}
+
+                if (trail.length > 1 || ripples.length > 0) {{
+                    rafId = requestAnimationFrame(drawFrame);
+                }}
+            }}
+
+            canvas.__mcCursorUpdate = (x, y, kind) => {{
+                const now = performance.now();
+                if (kind === 'down') {{
+                    pressed = true;
+                    ripples.push({{ x, y, t: now }});
+                }} else if (kind === 'up') {{
+                    pressed = false;
+                }}
+                cur = {{ x, y, kind }};
+                if (kind !== 'up') {{
+                    trail.push({{ x, y, t: now, kind }});
+                    if (trail.length > 42) trail.shift();
+                }}
+                if (rafId === null) {{
+                    rafId = requestAnimationFrame(drawFrame);
+                }}
+            }};
+        }})()"""
+        try:
+            self.page.evaluate(js_code)
+            self._cursor_canvas_id = cid
+            pos = self.get_mouse_pos()
+            if pos is not None:
+                self._render_cursor_marker(pos[0], pos[1], "idle")
+        except Exception as e:  # pylint: disable=broad-exception-caught
+            LOGGER.debug("Failed to start cursor overlay: %s", e)
+
+    def _action_stop_cursor_overlay(self):
+        """Remove the virtual mouse cursor visualization canvas."""
+        if not self._cursor_canvas_id:
+            return
+        cid = self._cursor_canvas_id
+        self._cursor_canvas_id = None
+        if self.page is None or self.page.is_closed():
+            return
+        try:
+            self.page.evaluate(
+                f"(() => {{ const c = document.getElementById('{cid}'); if (c) c.remove(); }})()"
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass
+
+    def _action_mouse_move_point_if_gen(self, x: float, y: float, gen: int) -> None:
+        """Emit a single idle cursor point inside BrowserThread only if generation still matches."""
+        if self.get_cursor_gen() != gen:
+            return
+        if self.page is None or self.page.is_closed():
+            return
+        bounds = CanvasBounds.from_viewport(self.width, self.height)
+        pt = bounds.clamp(Pt(x, y))
+        self.page.mouse.move(x=pt.x, y=pt.y, steps=1)
+        self._set_mouse_pos(pt.x, pt.y)
+        self._render_cursor_marker(pt.x, pt.y, "idle")
+
+    def _action_mouse_move(
+        self,
+        x: float,
+        y: float,
+        steps: int,
+        finish_event: threading.Event,
+        *,
+        duration_ms: int | None = None,
+        humanize: bool = True,
+        expressive: bool = True,
+        is_drag: bool = False,
+        cancel_event: threading.Event | None = None,
+        profile: CursorProfile | None = None,
+    ):
+        """Move mouse to (x, y) using humanized trajectory (or raw steps if humanize=False)."""
+        try:
+            if self.page is None or self.page.is_closed():
+                return
+            if cancel_event is not None and cancel_event.is_set():
+                return
+
+            bounds = CanvasBounds.from_viewport(self.width, self.height)
+            target = bounds.clamp(Pt(float(x), float(y)))
+
+            if not humanize:
+                self.page.mouse.move(x=target.x, y=target.y, steps=max(1, int(steps)))
+                self._set_mouse_pos(target.x, target.y)
+                self._render_cursor_marker(target.x, target.y, "drag" if is_drag else "move")
+                return
+
+            cur = self.get_mouse_pos()
+            if cur is None:
+                start = bounds.clamp(
+                    Pt(self.width * random.uniform(0.42, 0.58), self.height * random.uniform(0.42, 0.58))
+                )
+            else:
+                start = bounds.clamp(Pt(cur[0], cur[1]))
+
+            if duration_ms is None:
+                dur_ms = estimate_approach_ms(
+                    start, target, self.width, profile=profile, brisk=not expressive
+                )
+                if is_drag:
+                    dur_ms = int(round(dur_ms * 1.18))
+            else:
+                dur_ms = max(1, int(duration_ms))
+
+            if is_drag:
+                pts = generate_drag(start, target, dur_ms, bounds, profile=profile)
+            else:
+                pts = generate_approach(
+                    start, target, dur_ms, bounds, profile=profile, expressive=expressive
+                )
+
+            kind = "drag" if is_drag else "move"
+
+            def _emit(px: float, py: float) -> bool:
+                if self.page is None or self.page.is_closed():
+                    return False
+                self.page.mouse.move(x=px, y=py, steps=1)
+                self._set_mouse_pos(px, py)
+                self._render_cursor_marker(px, py, kind)
+                return True
+
+            play_trajectory(
+                pts,
+                _emit,
+                cancel_event=cancel_event,
+                should_abort=self._stop_event.is_set,
+            )
+        finally:
+            finish_event.set()
+
+    def _action_mouse_click(
+        self,
+        delay: float,
+        finish_event: threading.Event,
+        x: float | None = None,
+        y: float | None = None,
+        *,
+        jiggle: bool = True,
+    ):
+        """Atomic mouse click at explicit (x, y) with natural hold duration and safe <=1.2px micro-jiggle."""
+        try:
+            if self.page is None or self.page.is_closed():
+                return
+            bounds = CanvasBounds.from_viewport(self.width, self.height)
+            hold_s = max(0.02, float(delay) / 1000.0)
+
+            click_pt: Pt | None = None
+            if x is not None and y is not None:
+                click_pt = bounds.clamp(Pt(float(x), float(y)))
+                self.page.mouse.move(x=click_pt.x, y=click_pt.y, steps=1)
+                self._set_mouse_pos(click_pt.x, click_pt.y)
+            else:
+                cur = self.get_mouse_pos()
+                if cur is not None:
+                    click_pt = bounds.clamp(Pt(cur[0], cur[1]))
+
             self.page.mouse.down()
-            time.sleep(delay/1000)
+            if click_pt is not None:
+                self._render_cursor_marker(click_pt.x, click_pt.y, "down")
+            try:
+                if jiggle and click_pt is not None and hold_s >= 0.045 and random.random() < 0.35:
+                    # Stay strictly within MAX_CLICK_JIGGLE_PX (<< 20px Majsoul drag threshold)
+                    angle = random.uniform(0.0, math.tau)
+                    mag = random.uniform(0.3, MAX_CLICK_JIGGLE_PX)
+                    jiggled = bounds.clamp(
+                        Pt(click_pt.x + mag * math.cos(angle), click_pt.y + mag * math.sin(angle))
+                    )
+                    first_half = hold_s * random.uniform(0.35, 0.65)
+                    time.sleep(first_half)
+                    self.page.mouse.move(x=jiggled.x, y=jiggled.y, steps=1)
+                    self._set_mouse_pos(jiggled.x, jiggled.y)
+                    self._render_cursor_marker(jiggled.x, jiggled.y, "drag")
+                    time.sleep(max(0.005, hold_s - first_half))
+                else:
+                    time.sleep(hold_s)
+            finally:
+                self.page.mouse.up()
+                cur_up = self.get_mouse_pos()
+                if cur_up is not None:
+                    self._render_cursor_marker(cur_up[0], cur_up[1], "up")
+        finally:
+            finish_event.set()
+
+    def _action_mouse_down(self, finish_event: threading.Event, x: float | None = None, y: float | None = None):
+        """Mouse down on page (re-syncs to explicit x, y if provided)."""
+        try:
+            if self.page is None or self.page.is_closed():
+                return
+            if x is not None and y is not None:
+                bounds = CanvasBounds.from_viewport(self.width, self.height)
+                pt = bounds.clamp(Pt(float(x), float(y)))
+                self.page.mouse.move(x=pt.x, y=pt.y, steps=1)
+                self._set_mouse_pos(pt.x, pt.y)
+            self.page.mouse.down()
+            cur = self.get_mouse_pos()
+            if cur is not None:
+                self._render_cursor_marker(cur[0], cur[1], "down")
+        finally:
+            finish_event.set()
+
+    def _action_mouse_up(self, finish_event: threading.Event):
+        """Mouse up on page."""
+        try:
+            if self.page is None or self.page.is_closed():
+                return
             self.page.mouse.up()
-        finish_event.set()
+            cur = self.get_mouse_pos()
+            if cur is not None:
+                self._render_cursor_marker(cur[0], cur[1], "up")
+        finally:
+            finish_event.set()
 
-    def _action_mouse_down(self, finish_event:threading.Event, x:float|None=None, y:float|None=None):
-        """ mouse down on page (re-syncs to explicit x,y if provided)"""
-        if x is not None and y is not None:
-            self.page.mouse.move(x=x, y=y, steps=1)
-        self.page.mouse.down()
-        finish_event.set()
-
-    def _action_mouse_up(self, finish_event:threading.Event):
-        """ mouse up on page"""
-        self.page.mouse.up()
-        finish_event.set()
-
-    def _action_mouse_wheel(self, dx:float, dy:float, finish_event:threading.Event):
-        self.page.mouse.wheel(dx, dy)
-        finish_event.set()
+    def _action_mouse_wheel(self, dx: float, dy: float, finish_event: threading.Event):
+        try:
+            if self.page is None or self.page.is_closed():
+                return
+            self.page.mouse.wheel(dx, dy)
+        finally:
+            finish_event.set()
 
     def _action_autohu(self):
         """ call autohu function in page"""
@@ -729,13 +1337,15 @@ class GameBrowser:
 
 
     def _set_overlay_visibility(self, visible: bool):
-        """Temporarily hide/show the HUD overlay canvas so visual template matching sees the clean game."""
-        if not self.is_overlay_working():
+        """Temporarily hide/show HUD & cursor overlay canvases so visual template matching sees the clean game."""
+        ids = [cid for cid in (self._canvas_id, self._cursor_canvas_id) if cid]
+        if not ids or self.page is None or self.page.is_closed():
             return
         vis = "visible" if visible else "hidden"
+        js_ids = json.dumps(ids)
         try:
             self.page.evaluate(
-                f"(() => {{ const c = document.getElementById('{self._canvas_id}'); if (c) c.style.visibility = '{vis}'; }})()"
+                f"(() => {{ for (const id of {js_ids}) {{ const c = document.getElementById(id); if (c) c.style.visibility = '{vis}'; }} }})()"
             )
         except Exception:  # pylint: disable=broad-exception-caught
             pass

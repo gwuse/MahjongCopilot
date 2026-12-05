@@ -320,11 +320,16 @@ class SettingsWindow(tk.Toplevel):
         ).grid(row=cur_row, column=2, columnspan=2, **args_entry)
 
         cur_row += 1
+        self.enable_cursor_overlay_var = tk.BooleanVar(value=getattr(self.st, 'enable_cursor_overlay', True))
+        ttk.Checkbutton(
+            main_frame, variable=self.enable_cursor_overlay_var,
+            text=self.st.lan().ENABLE_CURSOR_OVERLAY, width=std_wid * 2
+        ).grid(row=cur_row, column=0, columnspan=2, **args_entry)
         self.allow_upstream_update_var = tk.BooleanVar(value=getattr(self.st, 'allow_upstream_update', False))
         ttk.Checkbutton(
             main_frame, variable=self.allow_upstream_update_var,
-            text=self.st.lan().ALLOW_UPSTREAM_UPDATE, width=std_wid * 3
-        ).grid(row=cur_row, column=0, columnspan=3, **args_entry)
+            text=self.st.lan().ALLOW_UPSTREAM_UPDATE, width=std_wid * 2
+        ).grid(row=cur_row, column=2, columnspan=2, **args_entry)
         
         # tips :Settings
         cur_row += 1
@@ -466,6 +471,7 @@ class SettingsWindow(tk.Toplevel):
         self.st.auto_join_rest_minutes_lower = rest_lower_new
         self.st.auto_join_rest_minutes_upper = rest_upper_new
         self.st.enable_hud_indicators = self.enable_hud_indicators_var.get()
+        self.st.enable_cursor_overlay = self.enable_cursor_overlay_var.get()
         self.st.enable_coach_replay = self.enable_coach_replay_var.get()
         self.st.allow_upstream_update = allow_upstream_new
         

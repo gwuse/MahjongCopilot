@@ -33,6 +33,7 @@ class Settings:
         self.language:str = self._get_value("language", list(LAN_OPTIONS.keys())[-1], self.valid_language)  # language code
         self.enable_overlay:bool = self._get_value("enable_overlay", True, self.valid_bool) # not shown
         self.enable_hud_indicators:bool = self._get_value("enable_hud_indicators", True, self.valid_bool)
+        self.enable_cursor_overlay:bool = self._get_value("enable_cursor_overlay", True, self.valid_bool)
         self.enable_coach_replay:bool = self._get_value("enable_coach_replay", True, self.valid_bool)
         
         # AI Model settings

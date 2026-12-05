@@ -235,6 +235,7 @@ class BotManager:
         """ enable automation"""
         LOGGER.debug("Bot Manager enabling automation")
         self.st.enable_automation = True
+        self.automation.automate_idle_mouse_move(1.0)
         self.automation.decide_lobby_action()
         
         
@@ -321,6 +322,7 @@ class BotManager:
                 self._loop_post_msg()
                                     
             # loop ended, clean up before exit
+            self.automation.shutdown()
             if self.bot is not None:
                 LOGGER.info("Closing bot")
                 self.bot.close()
@@ -365,7 +367,7 @@ class BotManager:
             if isinstance(self.game_exception, utils.MITMException):
                 self.game_exception = None
                 
-        # check overlay
+        # check overlay & virtual cursor visualization
         if self.browser and self.browser.is_page_normal():
             if self.st.enable_overlay:
                 if self.browser.is_overlay_working() is False:
@@ -376,6 +378,13 @@ class BotManager:
                 if self.browser.is_overlay_working():
                     LOGGER.debug("Bot manager turning off browser overlay")
                     self.browser.stop_overlay()
+
+            if getattr(self.st, 'enable_cursor_overlay', True):
+                if not self.browser.is_cursor_overlay_working():
+                    self.browser.start_cursor_overlay()
+            else:
+                if self.browser.is_cursor_overlay_working():
+                    self.browser.stop_cursor_overlay()
         
         self.automation.automate_retry_pending(self.game_state)            # retry failed automation
         

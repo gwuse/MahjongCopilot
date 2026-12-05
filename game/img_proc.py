@@ -18,24 +18,85 @@ from common.log_helper import LOGGER
 from .browser import GameBrowser
 
 
-def crop_to_16x9(img: Image.Image) -> Image.Image:
-    """Crop the centered 16:9 game viewport when real letterboxing/pillarboxing exists.
+def _trim_uniform_viewport_padding(img: Image.Image) -> Image.Image:
+    """Strip solid uniform right/bottom Chromium padding around a top-left fixed viewport.
 
-    Small aspect drifts (<4%, e.g. Chromium HiDPI surface 1603x887 vs 1600x900)
-    are NOT pillarboxed and must not be side-cropped.
+    When Playwright uses a fixed viewport (e.g. 1280x720 -> 1600x900 at 125% DPI)
+    and the user resizes/maximizes the browser window (e.g. 1603x950 or 1920x1080),
+    CDP captures blank uniform strips on the right and/or bottom while real game
+    content remains anchored at top-left (0, 0).
+    """
+    if np is None:
+        return img
+    arr = np.asarray(img, dtype=np.float32)
+    h, w, _ = arr.shape
+    if w < 100 or h < 100:
+        return img
+
+    # Only trim bottom padding when top edge has real content (avoids breaking centered 16:10 letterbox)
+    top_std = float(arr[:8, :, :].std())
+    left_std = float(arr[:, :8, :].std())
+
+    new_h = h
+    if top_std >= 3.0:
+        row_std = arr.std(axis=(1, 2))
+        while new_h > int(h * 0.5) and row_std[new_h - 1] < 2.5:
+            new_h -= 1
+
+    # Only trim right padding when left edge has real content (avoids breaking centered 21:9 pillarbox)
+    new_w = w
+    if left_std >= 3.0:
+        col_std = arr[:new_h].std(axis=(0, 2))
+        while new_w > int(w * 0.5) and col_std[new_w - 1] < 2.5:
+            new_w -= 1
+
+    if new_w < w or new_h < h:
+        return img.crop((0, 0, new_w, new_h))
+    return img
+
+
+def crop_to_16x9(img: Image.Image) -> Image.Image:
+    """Crop the 16:9 game viewport from any aspect ratio or resized Playwright window.
+
+    1. Strips solid right/bottom Chromium padding from top-left anchored viewports
+       (e.g. 1603x950 or maximized 1920x1080 with 1600x900 content at (0,0)).
+    2. Leaves minor HiDPI aspect drifts (<4%, e.g. 1603x887) uncropped.
+    3. For taller/wider frames (>4% off 16:9), detects top-left anchored padding vs
+       true centered letterboxing/pillarboxing before cropping.
     """
     w, h = img.size
     if w <= 0 or h <= 0:
         return img
+    img = _trim_uniform_viewport_padding(img)
+    w, h = img.size
     aspect = w / float(h)
     target = 16.0 / 9.0
     if abs(aspect - target) / target < 0.04:
         return img
+
     scale = min(w / 16.0, h / 9.0)
     cw = max(1, int(round(16.0 * scale)))
     ch = max(1, int(round(9.0 * scale)))
     ox = (w - cw) // 2
     oy = (h - ch) // 2
+
+    if np is not None:
+        arr = np.asarray(img, dtype=np.float32)
+        if h > ch:
+            dh = h - ch
+            top_std = float(arr[:dh, :, :].std())
+            bot_std = float(arr[h - dh:, :, :].std())
+            # Blank padding only at bottom -> top-left anchored viewport
+            if bot_std < 8.0 and top_std > bot_std * 2.0 + 5.0:
+                oy = 0
+        if w > cw:
+            dw = w - cw
+            left_std = float(arr[:, :dw, :].std())
+            right_std = float(arr[:, w - dw:, :].std())
+            # Blank padding only at right -> top-left anchored viewport
+            if right_std < 8.0 and left_std > right_std * 2.0 + 5.0:
+                ox = 0
+
     return img.crop((ox, oy, ox + cw, oy + ch))
 
 
@@ -200,6 +261,17 @@ class ScreenState(Enum):
     MAIN_MENU = auto()          # Main lobby screen (Ranked / Tournament / Friendly)
 
 
+def _zoom_template(tmpl: Image.Image, scale: float) -> Image.Image:
+    """Center-crop a zoomed copy of `tmpl` to match Majsoul's hover button scale (~1.05x-1.10x)."""
+    w, h = tmpl.size
+    sw = max(w, int(round(w * scale)))
+    sh = max(h, int(round(h * scale)))
+    scaled = tmpl.resize((sw, sh), Image.Resampling.BILINEAR)
+    ox = (sw - w) // 2
+    oy = (sh - h) // 2
+    return scaled.crop((ox, oy, ox + w, oy + h))
+
+
 @dataclass(frozen=True)
 class RoiSpec:
     """Normalized 16:9 ROI box and matching threshold for a ScreenState."""
@@ -208,6 +280,9 @@ class RoiSpec:
     box: tuple[float, float, float, float]  # (x1, y1, x2, y2) in [0, 1] 16:9 coords
     min_ncc: float = 0.75
     max_mad: float = 45.0
+    hover_scales: tuple[float, ...] = ()
+    low_mad_min_ncc: float | None = None
+    low_mad_max_mad: float | None = None
 
 
 # Ordered by strict detection priority (modals & matchmaking checked before main menu / modes)
@@ -219,8 +294,15 @@ ROI_SPECS: tuple[RoiSpec, ...] = (
     RoiSpec(ScreenState.GAMEOVER_REWARD,  'gameover_reward.png',  (0.415, 0.195, 0.595, 0.275), min_ncc=0.65, max_mad=55.0),
     RoiSpec(ScreenState.ROUND_CONFIRM,    'round_confirm.png',    (0.902, 0.902, 0.958, 0.952), min_ncc=0.75, max_mad=45.0),
     RoiSpec(ScreenState.SUBPAGE_BACK,     'subpage_back.png',     (0.015, 0.022, 0.076, 0.120), min_ncc=0.75, max_mad=45.0),
-    RoiSpec(ScreenState.RANKED_LEVELS,    'ranked_levels.png',    (0.640, 0.325, 0.805, 0.415), min_ncc=0.72, max_mad=45.0),
-    RoiSpec(ScreenState.RANKED_MODES,     'ranked_modes.png',     (0.655, 0.322, 0.805, 0.405), min_ncc=0.72, max_mad=45.0),
+    # Ranked level/mode buttons zoom ~1.07x when hovered right after clicking Ranked/Bronze
+    RoiSpec(
+        ScreenState.RANKED_LEVELS, 'ranked_levels.png', (0.640, 0.325, 0.805, 0.415),
+        min_ncc=0.70, max_mad=45.0, hover_scales=(1.07,), low_mad_min_ncc=0.58, low_mad_max_mad=22.0,
+    ),
+    RoiSpec(
+        ScreenState.RANKED_MODES, 'ranked_modes.png', (0.655, 0.322, 0.805, 0.405),
+        min_ncc=0.70, max_mad=45.0, hover_scales=(1.07,), low_mad_min_ncc=0.58, low_mad_max_mad=22.0,
+    ),
     # Language-independent main menu ornaments (koi on Friendly + lantern on Tournament)
     RoiSpec(ScreenState.MAIN_MENU,        'main_menu_koi.png',    (0.820, 0.660, 0.880, 0.790), min_ncc=0.72, max_mad=40.0),
     RoiSpec(ScreenState.MAIN_MENU,        'main_menu_lantern.png',(0.815, 0.455, 0.875, 0.595), min_ncc=0.72, max_mad=40.0),
@@ -236,7 +318,7 @@ class GameVisual:
             raise ValueError("Browser is None")
 
         self.temp_dict: dict[ImgTemp, tuple[Image.Image, Image.Image]] = {}
-        self.roi_templates: list[tuple[RoiSpec, Image.Image]] = []
+        self.roi_templates: list[tuple[RoiSpec, list[Image.Image]]] = []
         self._load_imgs()
 
     def _load_imgs(self) -> None:
@@ -258,9 +340,25 @@ class GameVisual:
             if os.path.exists(roi_path):
                 try:
                     tmpl = Image.open(roi_path).convert('RGB')
-                    self.roi_templates.append((spec, tmpl))
+                    variants = [tmpl]
+                    for sc in spec.hover_scales:
+                        variants.append(_zoom_template(tmpl, sc))
+                    self.roi_templates.append((spec, variants))
                 except Exception as e:  # pylint: disable=broad-exception-caught
                     LOGGER.warning("Failed to load ROI template %s: %s", roi_path, e)
+
+    @staticmethod
+    def _spec_matched(spec: RoiSpec, ncc: float, mad: float) -> bool:
+        if ncc >= spec.min_ncc and mad <= spec.max_mad:
+            return True
+        if (
+            spec.low_mad_min_ncc is not None
+            and spec.low_mad_max_mad is not None
+            and ncc >= spec.low_mad_min_ncc
+            and mad <= spec.low_mad_max_mad
+        ):
+            return True
+        return False
 
     def detect_screen_state_from_image(self, img_input: Image.Image) -> tuple[ScreenState, float, float]:
         """Classify a single screenshot into a ScreenState using 16:9 crop + local ROI matching.
@@ -272,12 +370,18 @@ class GameVisual:
         best_unknown = (0.0, 255.0)
         best_name = ""
 
-        for spec, tmpl in self.roi_templates:
-            ncc, mad = _sliding_roi_ncc_mad(im16, spec.box, tmpl)
-            if ncc >= spec.min_ncc and mad <= spec.max_mad:
-                return spec.state, ncc, mad
-            if ncc > best_unknown[0]:
-                best_unknown = (ncc, mad)
+        for spec, variants in self.roi_templates:
+            spec_best_ncc, spec_best_mad = -1.0, 255.0
+            for tmpl in variants:
+                ncc, mad = _sliding_roi_ncc_mad(im16, spec.box, tmpl)
+                if ncc > spec_best_ncc:
+                    spec_best_ncc, spec_best_mad = ncc, mad
+                if ncc >= spec.min_ncc and mad <= spec.max_mad:
+                    return spec.state, ncc, mad
+            if self._spec_matched(spec, spec_best_ncc, spec_best_mad):
+                return spec.state, spec_best_ncc, spec_best_mad
+            if spec_best_ncc > best_unknown[0]:
+                best_unknown = (spec_best_ncc, spec_best_mad)
                 best_name = spec.filename
 
         # Fallback: legacy masked MAIN_MENU check (for older/unusual themes)

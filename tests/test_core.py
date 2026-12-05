@@ -120,11 +120,16 @@ def _ensure_optional_stubs():
 
     pil = sys.modules['PIL']
     if not hasattr(pil, 'Image'):
-        class _DummyImage:
-            Image = object
-        pil.Image = _DummyImage
-        pil.ImageChops = object
-        pil.ImageStat = object
+        try:
+            import PIL.Image  # noqa: F401
+            import PIL.ImageChops  # noqa: F401
+            import PIL.ImageStat  # noqa: F401
+        except ImportError:
+            class _DummyImage:
+                Image = object
+            pil.Image = _DummyImage
+            pil.ImageChops = object
+            pil.ImageStat = object
 
     pw_err = sys.modules['playwright._impl._errors']
     if not hasattr(pw_err, 'TargetClosedError'):
@@ -572,6 +577,18 @@ class TestAutomation(unittest.TestCase):
         steps = list(auto._end_game_iter())
         clicks = [s for s in steps if isinstance(s, ActionStepClick)]
         self.assertEqual(len(clicks), 0)
+
+    def test_end_game_iter_clicks_through_button_hover_unknown(self):
+        auto = self._make_automation(1280, 720)
+        # First check -> GAMEOVER_CONFIRM; hovering the gold button causes UNKNOWN -> MUST still click!
+        auto.g_v.detect_screen_state = mock.Mock(side_effect=[
+            (ScreenState.GAMEOVER_CONFIRM, 0.95, 5.0),
+            (ScreenState.UNKNOWN, 0.39, 41.0),
+            (ScreenState.MAIN_MENU, 0.97, 5.0),
+        ])
+        steps = list(auto._end_game_iter())
+        clicks = [s for s in steps if isinstance(s, ActionStepClick)]
+        self.assertEqual(len(clicks), 1)
 
     def test_end_game_iter_handles_reward_popup_and_subpage_back(self):
         auto = self._make_automation(1280, 720)
