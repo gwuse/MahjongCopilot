@@ -1,5 +1,6 @@
 """ Game Broswer class for controlling maj-soul web client operations"""
 import base64
+from collections import deque
 import json
 import logging
 import math
@@ -77,8 +78,17 @@ class GameBrowser:
         self._last_botleft_text = None
         self._last_guide = None
         self._last_indicators = None
+        # physical mouse yield/avoidance state
+        self._input_mon_key: str | None = None
+        self._last_phys_poll_time: float = 0.0
+        self._physical_yield_seconds: float = 3.5
+        self._physical_yield_leave_cap: float = 1.2
         with self._mouse_pos_lock:
             self._mouse_pos: tuple[float, float] | None = None
+            self._physical_yield_until: float = 0.0
+            self._recent_synthetic: deque[tuple[float, float, float]] = deque(maxlen=200)
+            self._last_synthetic_btn_ts: float = 0.0
+            self._last_synthetic_wheel_ts: float = 0.0
         self.bump_cursor_gen()
         self._cdp_session = None
 
@@ -212,6 +222,7 @@ class GameBrowser:
                             self.page = open_pages[-1]
                             self._canvas_id = None
                             self._cursor_canvas_id = None
+                            self._input_mon_key = None
                             self._cdp_session = None
                             self._base_dpr = None
                             self._last_seen_inner = None
@@ -236,6 +247,11 @@ class GameBrowser:
                             # Transient error during page navigation/redirect; do NOT kill browser thread
                             LOGGER.debug("Transient page check error (ignoring): %s", nav_e)
                             self._last_update_time = time.time()
+
+                    now_mono = time.perf_counter()
+                    if self.is_page_normal() and now_mono - self._last_phys_poll_time >= 0.10:
+                        self._last_phys_poll_time = now_mono
+                        self._poll_physical_mouse()
                 except TargetClosedError:
                     LOGGER.info("Browser target closed. exiting.")
                     break
@@ -471,6 +487,180 @@ class GameBrowser:
         with self._mouse_pos_lock:
             self._mouse_pos = (float(x), float(y))
 
+    def _record_synthetic_move(self, x: float, y: float) -> None:
+        now = time.perf_counter()
+        with self._mouse_pos_lock:
+            self._recent_synthetic.append((float(x), float(y), now))
+
+    def _record_synthetic_button(self) -> None:
+        now = time.perf_counter()
+        with self._mouse_pos_lock:
+            self._last_synthetic_btn_ts = now
+
+    def _record_synthetic_wheel(self) -> None:
+        now = time.perf_counter()
+        with self._mouse_pos_lock:
+            self._last_synthetic_wheel_ts = now
+
+    def is_physical_mouse_yielding(self) -> bool:
+        """Return True while idle automation should yield because user moved/clicked physical mouse."""
+        now = time.perf_counter()
+        with self._mouse_pos_lock:
+            return now < self._physical_yield_until
+
+    def _is_synthetic_match(
+        self,
+        x: float,
+        y: float,
+        now: float,
+        tol_px: float = 3.0,
+        window_s: float = 2.0,
+    ) -> bool:
+        """Return True if (x, y) matches a synthetic move emitted within `window_s`."""
+        with self._mouse_pos_lock:
+            for sx, sy, ts in reversed(self._recent_synthetic):
+                if now - ts > window_s:
+                    break
+                if math.hypot(x - sx, y - sy) <= tol_px:
+                    return True
+        return False
+
+    def _ensure_physical_mouse_monitor(self) -> bool:
+        """Install lightweight passive DOM listener to detect real physical mouse input inside viewport."""
+        if self.page is None or self.page.is_closed() or not hasattr(self.page, "evaluate"):
+            return False
+        if self._input_mon_key:
+            return True
+        key = "__mc_im_" + utils.random_str(8)
+        js_code = f"""(() => {{
+            if (document['{key}']) return true;
+            const buf = [];
+            let lastT = 0;
+            let lastX = -9999;
+            let lastY = -9999;
+            const push = (ev) => {{
+                buf.push(ev);
+                if (buf.length > 64) buf.shift();
+            }};
+            window.addEventListener('mousemove', (e) => {{
+                const now = performance.now();
+                const dx = e.clientX - lastX;
+                const dy = e.clientY - lastY;
+                if (now - lastT < 25 && (dx * dx + dy * dy) < 9) return;
+                lastT = now;
+                lastX = e.clientX;
+                lastY = e.clientY;
+                push({{ t: 'move', x: e.clientX, y: e.clientY }});
+            }}, {{ capture: true, passive: true }});
+            window.addEventListener('mousedown', (e) => {{
+                push({{ t: 'down', x: e.clientX, y: e.clientY }});
+            }}, {{ capture: true, passive: true }});
+            window.addEventListener('wheel', (e) => {{
+                push({{ t: 'wheel', x: e.clientX, y: e.clientY }});
+            }}, {{ capture: true, passive: true }});
+            document.documentElement.addEventListener('mouseleave', () => {{
+                push({{ t: 'leave' }});
+            }}, {{ passive: true }});
+            Object.defineProperty(document, '{key}', {{
+                value: () => buf.splice(0, buf.length),
+                configurable: true,
+                enumerable: false,
+            }});
+            return true;
+        }})()"""
+        try:
+            self.page.evaluate(js_code)
+            self._input_mon_key = key
+            return True
+        except Exception:  # pylint: disable=broad-exception-caught
+            return False
+
+    def _process_page_mouse_events(self, events: list[dict], now: float | None = None) -> bool:
+        """Inspect drained page mouse events; yield idle cursor and sync position on physical input."""
+        if not events:
+            return False
+        ts = time.perf_counter() if now is None else float(now)
+        physical_detected = False
+        last_phys_pos: tuple[float, float] | None = None
+        saw_leave_after_phys = False
+
+        with self._mouse_pos_lock:
+            btn_recent = (ts - self._last_synthetic_btn_ts) <= 0.6
+            wheel_recent = (ts - self._last_synthetic_wheel_ts) <= 0.6
+
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            etype = ev.get("t")
+            if etype == "move":
+                ex, ey = ev.get("x"), ev.get("y")
+                if ex is None or ey is None:
+                    continue
+                fx, fy = float(ex), float(ey)
+                if not self._is_synthetic_match(fx, fy, ts):
+                    physical_detected = True
+                    last_phys_pos = (fx, fy)
+                    saw_leave_after_phys = False
+            elif etype == "down":
+                if not btn_recent:
+                    physical_detected = True
+                    ex, ey = ev.get("x"), ev.get("y")
+                    if ex is not None and ey is not None:
+                        last_phys_pos = (float(ex), float(ey))
+                    saw_leave_after_phys = False
+            elif etype == "wheel":
+                if not wheel_recent:
+                    physical_detected = True
+                    ex, ey = ev.get("x"), ev.get("y")
+                    if ex is not None and ey is not None:
+                        last_phys_pos = (float(ex), float(ey))
+                    saw_leave_after_phys = False
+            elif etype == "leave":
+                saw_leave_after_phys = True
+
+        if physical_detected:
+            bounds = CanvasBounds.from_viewport(self.width, self.height)
+            clamped_pt: Pt | None = None
+            if last_phys_pos is not None:
+                clamped_pt = bounds.clamp(Pt(last_phys_pos[0], last_phys_pos[1]))
+            yield_sec = self._physical_yield_leave_cap if saw_leave_after_phys else self._physical_yield_seconds
+            with self._mouse_pos_lock:
+                if clamped_pt is not None:
+                    self._mouse_pos = (clamped_pt.x, clamped_pt.y)
+                self._physical_yield_until = max(self._physical_yield_until, ts + yield_sec)
+            self.bump_cursor_gen()
+            if clamped_pt is not None:
+                self._render_cursor_marker(clamped_pt.x, clamped_pt.y, "physical")
+            return True
+
+        if saw_leave_after_phys:
+            with self._mouse_pos_lock:
+                if self._physical_yield_until > ts + self._physical_yield_leave_cap:
+                    self._physical_yield_until = ts + self._physical_yield_leave_cap
+        return False
+
+    def _poll_physical_mouse(self) -> bool:
+        """Drain physical mouse events from the page and yield idle cursor if user touched the window."""
+        if self.page is None or self.page.is_closed() or not hasattr(self.page, "evaluate"):
+            return False
+        if not self._input_mon_key:
+            self._ensure_physical_mouse_monitor()
+            return False
+        try:
+            events = self.page.evaluate(
+                f"(() => {{ const fn = document['{self._input_mon_key}']; return fn ? fn() : null; }})()"
+            )
+            if events is None:
+                # Page reloaded/navigated; re-install monitor cleanly
+                self._input_mon_key = None
+                self._ensure_physical_mouse_monitor()
+                return False
+            if isinstance(events, list) and events:
+                return self._process_page_mouse_events(events)
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass
+        return False
+
     def get_cursor_gen(self) -> int:
         """Return current cursor generation token (incremented when active gestures preempt idle)."""
         with self._cursor_gen_lock:
@@ -699,6 +889,7 @@ class GameBrowser:
                 drag: '#00E676',
                 down: '#FFAB40',
                 up: '#00E676',
+                physical: '#B388FF',
             }};
 
             function drawFrame(now) {{
@@ -795,7 +986,7 @@ class GameBrowser:
                     pressed = false;
                 }}
                 cur = {{ x, y, kind }};
-                if (kind !== 'up') {{
+                if (kind !== 'up' && kind !== 'physical') {{
                     trail.push({{ x, y, t: now, kind }});
                     if (trail.length > 42) trail.shift();
                 }}
@@ -830,12 +1021,13 @@ class GameBrowser:
 
     def _action_mouse_move_point_if_gen(self, x: float, y: float, gen: int) -> None:
         """Emit a single idle cursor point inside BrowserThread only if generation still matches."""
-        if self.get_cursor_gen() != gen:
+        if self.get_cursor_gen() != gen or self.is_physical_mouse_yielding():
             return
         if self.page is None or self.page.is_closed():
             return
         bounds = CanvasBounds.from_viewport(self.width, self.height)
         pt = bounds.clamp(Pt(x, y))
+        self._record_synthetic_move(pt.x, pt.y)
         self.page.mouse.move(x=pt.x, y=pt.y, steps=1)
         self._set_mouse_pos(pt.x, pt.y)
         self._render_cursor_marker(pt.x, pt.y, "idle")
@@ -865,6 +1057,7 @@ class GameBrowser:
             target = bounds.clamp(Pt(float(x), float(y)))
 
             if not humanize:
+                self._record_synthetic_move(target.x, target.y)
                 self.page.mouse.move(x=target.x, y=target.y, steps=max(1, int(steps)))
                 self._set_mouse_pos(target.x, target.y)
                 self._render_cursor_marker(target.x, target.y, "drag" if is_drag else "move")
@@ -899,6 +1092,7 @@ class GameBrowser:
             def _emit(px: float, py: float) -> bool:
                 if self.page is None or self.page.is_closed():
                     return False
+                self._record_synthetic_move(px, py)
                 self.page.mouse.move(x=px, y=py, steps=1)
                 self._set_mouse_pos(px, py)
                 self._render_cursor_marker(px, py, kind)
@@ -932,6 +1126,7 @@ class GameBrowser:
             click_pt: Pt | None = None
             if x is not None and y is not None:
                 click_pt = bounds.clamp(Pt(float(x), float(y)))
+                self._record_synthetic_move(click_pt.x, click_pt.y)
                 self.page.mouse.move(x=click_pt.x, y=click_pt.y, steps=1)
                 self._set_mouse_pos(click_pt.x, click_pt.y)
             else:
@@ -939,6 +1134,7 @@ class GameBrowser:
                 if cur is not None:
                     click_pt = bounds.clamp(Pt(cur[0], cur[1]))
 
+            self._record_synthetic_button()
             self.page.mouse.down()
             if click_pt is not None:
                 self._render_cursor_marker(click_pt.x, click_pt.y, "down")
@@ -952,6 +1148,7 @@ class GameBrowser:
                     )
                     first_half = hold_s * random.uniform(0.35, 0.65)
                     time.sleep(first_half)
+                    self._record_synthetic_move(jiggled.x, jiggled.y)
                     self.page.mouse.move(x=jiggled.x, y=jiggled.y, steps=1)
                     self._set_mouse_pos(jiggled.x, jiggled.y)
                     self._render_cursor_marker(jiggled.x, jiggled.y, "drag")
@@ -959,6 +1156,7 @@ class GameBrowser:
                 else:
                     time.sleep(hold_s)
             finally:
+                self._record_synthetic_button()
                 self.page.mouse.up()
                 cur_up = self.get_mouse_pos()
                 if cur_up is not None:
@@ -974,8 +1172,10 @@ class GameBrowser:
             if x is not None and y is not None:
                 bounds = CanvasBounds.from_viewport(self.width, self.height)
                 pt = bounds.clamp(Pt(float(x), float(y)))
+                self._record_synthetic_move(pt.x, pt.y)
                 self.page.mouse.move(x=pt.x, y=pt.y, steps=1)
                 self._set_mouse_pos(pt.x, pt.y)
+            self._record_synthetic_button()
             self.page.mouse.down()
             cur = self.get_mouse_pos()
             if cur is not None:
@@ -988,6 +1188,7 @@ class GameBrowser:
         try:
             if self.page is None or self.page.is_closed():
                 return
+            self._record_synthetic_button()
             self.page.mouse.up()
             cur = self.get_mouse_pos()
             if cur is not None:
@@ -999,6 +1200,7 @@ class GameBrowser:
         try:
             if self.page is None or self.page.is_closed():
                 return
+            self._record_synthetic_wheel()
             self.page.mouse.wheel(dx, dy)
         finally:
             finish_event.set()

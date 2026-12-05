@@ -920,6 +920,82 @@ class TestBrowserAndAutomationIntegration(unittest.TestCase):
         self.assertEqual(br_clamp.height, 700)
         self.assertEqual(br_clamp.width, int(round(700 * 16.0 / 9.0)))
 
+    def test_physical_mouse_yield_ignores_synthetic_and_pauses_idle_cursor(self):
+        br = GameBrowser(1280, 720)
+        br.page = _FakePlaywrightPage()
+
+        # 1. Synthetic moves rounded to integer pixels must NOT trigger physical yield
+        br._record_synthetic_move(800.4, 512.7)
+        br._set_mouse_pos(800.4, 512.7)
+        gen_before = br.get_cursor_gen()
+        self.assertFalse(br._process_page_mouse_events([{"t": "move", "x": 800, "y": 513}]))
+        self.assertFalse(br.is_physical_mouse_yielding())
+        self.assertEqual(br.get_cursor_gen(), gen_before)
+
+        # Synthetic button/wheel events within window must NOT trigger physical yield
+        br._record_synthetic_button()
+        br._record_synthetic_wheel()
+        self.assertFalse(br._process_page_mouse_events([
+            {"t": "down", "x": 800, "y": 513},
+            {"t": "wheel", "x": 800, "y": 513},
+        ]))
+        self.assertFalse(br.is_physical_mouse_yielding())
+
+        # 2. Real physical mouse move far from synthetic points triggers yield, bumps gen & syncs pos
+        detected = br._process_page_mouse_events([{"t": "move", "x": 220, "y": 310}])
+        self.assertTrue(detected)
+        self.assertTrue(br.is_physical_mouse_yielding())
+        self.assertGreater(br.get_cursor_gen(), gen_before)
+        self.assertEqual(br.get_mouse_pos(), (220.0, 310.0))
+
+        # Idle move points are dropped while yielding even if generation matched
+        cur_gen = br.get_cursor_gen()
+        br.page.mouse.events.clear()
+        br._action_mouse_move_point_if_gen(900.0, 650.0, cur_gen)
+        self.assertEqual(len(br.page.mouse.events), 0)
+        self.assertEqual(br.get_mouse_pos(), (220.0, 310.0))
+
+        # 3. mouseleave trims long yield down to leave cap so idle resumes promptly after leaving window
+        now = time.perf_counter()
+        with br._mouse_pos_lock:
+            br._physical_yield_until = now + 10.0
+        br._process_page_mouse_events([{"t": "leave"}], now=now)
+        with br._mouse_pos_lock:
+            self.assertLessEqual(br._physical_yield_until, now + br._physical_yield_leave_cap + 1e-6)
+
+        # 4. IdleCursorActor respects is_physical_mouse_yielding() and pauses completely while yielding
+        with br._mouse_pos_lock:
+            br._physical_yield_until = time.perf_counter() + 5.0
+        actor = IdleCursorActor(
+            browser=br,
+            should_wander=lambda: True,
+            to_client_coords=lambda x, y: (x * 80.0, y * 80.0),
+            profile=CursorProfile(own_active=0.95, other_active=0.95),
+            rng=random.Random(7),
+        )
+        self.assertFalse(actor._can_step())
+        with br._mouse_pos_lock:
+            br._physical_yield_until = 0.0
+        self.assertTrue(actor._can_step())
+
+        # 5. _poll_physical_mouse installs monitor, drains events, and re-installs after page reload
+        eval_returns = [True, [{"t": "move", "x": 350, "y": 420}], None, True]
+        class _PollPage(_FakePlaywrightPage):
+            def evaluate(self, _expr):
+                return eval_returns.pop(0) if eval_returns else []
+
+        br2 = GameBrowser(1280, 720)
+        br2.page = _PollPage()
+        self.assertFalse(br2._poll_physical_mouse())  # installs monitor
+        self.assertIsNotNone(br2._input_mon_key)
+        self.assertTrue(br2._poll_physical_mouse())   # drains physical move -> yields & syncs pos
+        self.assertEqual(br2.get_mouse_pos(), (350.0, 420.0))
+        self.assertTrue(br2.is_physical_mouse_yielding())
+        old_key = br2._input_mon_key
+        self.assertFalse(br2._poll_physical_mouse())  # None -> page reloaded -> re-installs with new key
+        self.assertIsNotNone(br2._input_mon_key)
+        self.assertNotEqual(br2._input_mon_key, old_key)
+
 
 if __name__ == "__main__":
     unittest.main()

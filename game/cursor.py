@@ -606,6 +606,11 @@ class IdleCursorActor:
         with self._lock:
             if self._preempt_count > 0:
                 return False
+        if (
+            hasattr(self._browser, "is_physical_mouse_yielding")
+            and self._browser.is_physical_mouse_yielding()
+        ):
+            return False
         try:
             return bool(self._should_wander())
         except Exception:  # pylint: disable=broad-exception-caught
